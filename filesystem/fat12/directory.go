@@ -253,8 +253,8 @@ func (d *Directory) createVolumeLabel(name string) (*directoryEntry, error) {
 	entry := directoryEntry{
 		filenameLong:      "",
 		longFilenameSlots: -1,
-		filenameShort:     name[:8],
-		fileExtension:     name[8:11],
+		filenameShort:     strings.TrimRight(name[:8], " "),
+		fileExtension:     strings.TrimRight(name[8:11], " "),
 		fileSize:          0,
 		clusterLocation:   0,
 		filesystem:        d.filesystem,
