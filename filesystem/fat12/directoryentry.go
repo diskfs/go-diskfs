@@ -46,6 +46,9 @@ type directoryEntry struct {
 	filesystem         *FileSystem
 	longFilenameSlots  int
 	isNew              bool
+	// clusters caches the cluster chain of a file, for all of its open handles,
+	// so that sequential reads don't walk it every time
+	clusters []uint32
 }
 
 func (de *directoryEntry) Info() (iofs.FileInfo, error) {

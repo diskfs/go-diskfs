@@ -52,6 +52,8 @@ type FileSystem struct {
 	// open files and later calls all change the same copy of its entries.
 	directories   map[uint32]*Directory
 	directoriesMu sync.Mutex
+	// clustersMu guards the cluster chain each file entry caches for its open handles.
+	clustersMu sync.Mutex
 }
 
 // NewFileSystem constructs a FileSystem with caller-supplied table and layout
@@ -666,6 +668,7 @@ func (fs *FileSystem) OpenFile(p string, flag int) (filesystem.File, error) {
 		}
 		targetEntry.fileSize = 0
 		targetEntry.clusterLocation = 0
+		fs.setClusters(targetEntry, nil)
 		if err := fs.writeDirectoryEntries(parentDir); err != nil {
 			return nil, fmt.Errorf("error writing directory file %s to disk: %w", p, err)
 		}
@@ -1144,6 +1147,13 @@ func (fs *FileSystem) forgetDirectory(cluster uint32) {
 	fs.directoriesMu.Lock()
 	defer fs.directoriesMu.Unlock()
 	delete(fs.directories, cluster)
+}
+
+// setClusters replaces the cluster chain cached on entry.
+func (fs *FileSystem) setClusters(entry *directoryEntry, clusters []uint32) {
+	fs.clustersMu.Lock()
+	defer fs.clustersMu.Unlock()
+	entry.clusters = clusters
 }
 
 func (fs *FileSystem) allocateSpace(size uint64, previous uint32) ([]uint32, error) {
