@@ -1423,7 +1423,26 @@ func (fs *FileSystem) Remove(p string) error {
 	if err != nil {
 		return fmt.Errorf("could not read inode %d for %s: %v", entry.inode, p, err)
 	}
-	extents, err := removedInode.extents.blocks(fs)
+	parentInode, err := fs.readInode(parentDir.inode)
+	if err != nil {
+		return fmt.Errorf("could not read parent inode %d for %s: %w", parentDir.inode, p, err)
+	}
+	dirBlock, dirOffset, err := fs.prepareDirectoryUnlink(parentInode, entry)
+	if err != nil {
+		return err
+	}
+	// Unlinking one name must not release storage owned by surviving hard links.
+	if removedInode.fileType != fileTypeDirectory && removedInode.hardLinks > 1 {
+		if _, err := writableFile.WriteAt(dirBlock, dirOffset); err != nil {
+			return fmt.Errorf("could not remove directory entry: %w", err)
+		}
+		removedInode.hardLinks--
+		return fs.writeInodeLinkCount(removedInode)
+	}
+	if removedInode.extendedAttributeBlock != 0 {
+		return fmt.Errorf("removing inode %d with an external extended attribute block is not supported", entry.inode)
+	}
+	extents, err := fs.removalExtents(removedInode)
 	if err != nil {
 		return fmt.Errorf("could not read extents for inode %d for %s: %v", entry.inode, p, err)
 	}
@@ -1436,7 +1455,7 @@ func (fs *FileSystem) Remove(p string) error {
 	for _, e := range extents {
 		for i := e.startingBlock; i < e.startingBlock+uint64(e.count); i++ {
 			// determine what block group this block is in, and read the bitmap for that blockgroup
-			bg := blockGroupForBlock(int(i), fs.superblock.blocksPerGroup)
+			bg := blockGroupForBlock(i, fs.superblock.blocksPerGroup, fs.superblock.firstDataBlock)
 			dataBlockBitmap, ok := blockBitmaps[bg]
 			if !ok {
 				dataBlockBitmap, err = fs.readBlockBitmap(bg)
@@ -1457,6 +1476,9 @@ func (fs *FileSystem) Remove(p string) error {
 			totalFreed++
 		}
 	}
+	if _, err := writableFile.WriteAt(dirBlock, dirOffset); err != nil {
+		return fmt.Errorf("could not remove directory entry: %w", err)
+	}
 	for bg, dataBlockBitmap := range blockBitmaps {
 		if err := fs.writeBlockBitmap(dataBlockBitmap, bg); err != nil {
 			return fmt.Errorf("could not write block bitmap back to disk: %v", err)
@@ -1467,60 +1489,6 @@ func (fs *FileSystem) Remove(p string) error {
 	}
 	if err := fs.writeGDT(); err != nil {
 		return fmt.Errorf("could not write GDT after block deallocation: %v", err)
-	}
-
-	// remove the directory entry from the parent
-	newEntries := make([]*directoryEntry, 0, len(parentDir.entries)-1)
-	for _, e := range parentDir.entries {
-		if e.inode == entry.inode {
-			continue
-		}
-		newEntries = append(newEntries, e)
-	}
-	parentDir.entries = newEntries
-	parentInode, err := fs.readInode(parentDir.inode)
-	if err != nil {
-		return fmt.Errorf("could not read inode %d for %s: %v", entry.inode, path.Base(p), err)
-	}
-	// write the parent directory back
-	dirBytes := parentDir.toBytes(
-		fs.superblock.blockSize,
-		fs.dirChecksumAppender(parentDir.inode, parentInode.nfsFileVersion),
-		fs.superblock.features.metadataChecksums,
-	)
-	extents, err = parentInode.extents.blocks(fs)
-	if err != nil {
-		return fmt.Errorf("could not read extents for inode %d for %s: %v", entry.inode, path.Base(p), err)
-	}
-	// write the directory bytes back to the blocks, ensure block-aligned
-	bs := int(fs.superblock.blockSize)
-	written := 0
-	for _, e := range extents {
-		for i := 0; i < int(e.count); i++ {
-			if written >= len(dirBytes) {
-				break
-			}
-			start := written
-			end := start + bs
-			if end > len(dirBytes) {
-				end = len(dirBytes)
-			}
-			b := dirBytes[start:end]
-
-			fileOff := (int64(e.startingBlock) + int64(i)) * int64(bs)
-
-			if _, err := writableFile.WriteAt(b, fileOff); err != nil {
-				return fmt.Errorf("could not write inode bitmap back to disk: %v", err)
-			}
-			// If the last block is short, zero-pad the remainder up to block size
-			if len(b) < bs {
-				zeros := make([]byte, bs-len(b))
-				if _, err := writableFile.WriteAt(zeros, fileOff+int64(len(b))); err != nil {
-					return fmt.Errorf("could not pad directory block: %w", err)
-				}
-			}
-			written += bs
-		}
 	}
 
 	// clear the inode from the inode bitmap
@@ -1562,7 +1530,7 @@ func (fs *FileSystem) Remove(p string) error {
 		// an empty directory must decrement the parent's link count.
 		if parentInode.hardLinks > 0 {
 			parentInode.hardLinks--
-			if err := fs.writeInode(parentInode); err != nil {
+			if err := fs.writeInodeLinkCount(parentInode); err != nil {
 				return fmt.Errorf("could not update parent inode %d link count: %v", parentInode.number, err)
 			}
 		}
@@ -2398,7 +2366,7 @@ func (fs *FileSystem) deallocateExtents(toClear extents) error {
 	for _, e := range toClear {
 		// get the block group for the blocks in the extents
 		for block := e.startingBlock; block < e.startingBlock+uint64(e.count); block++ {
-			bg := blockGroupForBlock(int(block), fs.superblock.blocksPerGroup)
+			bg := blockGroupForBlock(block, fs.superblock.blocksPerGroup, fs.superblock.firstDataBlock)
 			// clear the block bitmap entries for the blocks in the extents
 			if _, ok := blockBitmaps[bg]; !ok {
 				bs, err := fs.readBlockBitmap(bg)
@@ -3259,8 +3227,8 @@ func groupDescriptorInodeTableBlocks(index int, sb *superblock) uint64 {
 func blockGroupForInode(inodeNumber int, inodesPerGroup uint32) int {
 	return (inodeNumber - 1) / int(inodesPerGroup)
 }
-func blockGroupForBlock(blockNumber int, blocksPerGroup uint32) int {
-	return (blockNumber - 1) / int(blocksPerGroup)
+func blockGroupForBlock(blockNumber uint64, blocksPerGroup, firstDataBlock uint32) int {
+	return int((blockNumber - uint64(firstDataBlock)) / uint64(blocksPerGroup))
 }
 
 // given the superblock, build the group descriptors
