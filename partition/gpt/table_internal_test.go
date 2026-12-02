@@ -534,3 +534,56 @@ func TestRepairVerify(t *testing.T) {
 		t.Error(err)
 	}
 }
+
+func TestPartitionSectorSizesFromTable(t *testing.T) {
+	// partitions built in code carry no sector size of their own, so they must
+	// use the table's, not the 512-byte default
+	const (
+		sectorSize = 4096
+		diskSize   = 16 * 1024 * 1024
+		start      = 256
+	)
+	newTable := func() *Table {
+		return &Table{
+			LogicalSectorSize:  sectorSize,
+			PhysicalSectorSize: sectorSize,
+			Partitions: []*Partition{
+				{Index: 1, Start: start, Size: 4 * 1024 * 1024, Type: LinuxFilesystem},
+			},
+		}
+	}
+	want := int64(start * sectorSize)
+	t.Run("GetPartitions", func(t *testing.T) {
+		table := newTable()
+		if got := table.GetPartitions()[0].GetStart(); got != want {
+			t.Errorf("start %d, expected %d", got, want)
+		}
+	})
+	t.Run("Write", func(t *testing.T) {
+		f, err := os.CreateTemp(t.TempDir(), "disk_test")
+		if err != nil {
+			t.Fatalf("unable to create tempfile: %v", err)
+		}
+		defer f.Close()
+		if err := f.Truncate(diskSize); err != nil {
+			t.Fatalf("unable to size file: %v", err)
+		}
+		table := newTable()
+		if err := table.Write(f, diskSize); err != nil {
+			t.Fatal(err)
+		}
+		if got := table.Partitions[0].GetStart(); got != want {
+			t.Errorf("start %d, expected %d", got, want)
+		}
+	})
+	t.Run("Expand", func(t *testing.T) {
+		table := newTable()
+		table.GetPartitions()
+		p := table.Partitions[0]
+		size := p.Size
+		p.Expand(10)
+		if p.Size != size+10*sectorSize {
+			t.Errorf("size %d, expected %d", p.Size, size+10*sectorSize)
+		}
+	})
+}

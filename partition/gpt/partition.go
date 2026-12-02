@@ -311,6 +311,7 @@ func (p *Partition) Label() string {
 
 // Expand increases the size of the partition by a number of sectors
 func (p *Partition) Expand(sectors uint64) {
+	_, lss := p.sectorSizes()
 	p.End += sectors
-	p.Size += sectors * uint64(p.logicalSectorSize)
+	p.Size += sectors * uint64(lss)
 }
