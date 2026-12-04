@@ -515,6 +515,7 @@ func (t *Table) Write(f backend.WritableFile, size int64) error {
 	if !t.initialized {
 		t.initTable(size)
 	}
+	t.setPartitionSectorSizes()
 
 	// Serialize everything before touching the disk. Any encoding error
 	// here aborts cleanly without partial writes.
@@ -741,8 +742,28 @@ func seekDiskSize(f backend.File) (int64, error) {
 	return f.Seek(0, io.SeekEnd)
 }
 
+// setPartitionSectorSizes copies the table's sector sizes into its partitions.
+// Partitions read from disk get them in partitionFromBytes; partitions built
+// in code do not, and would otherwise compute offsets with 512-byte sectors.
+// Only sizes that differ are written, so that GetPartitions() on a table read
+// from disk does not write to its partitions.
+func (t *Table) setPartitionSectorSizes() {
+	for _, p := range t.Partitions {
+		if p == nil {
+			continue
+		}
+		if t.LogicalSectorSize != 0 && p.logicalSectorSize != t.LogicalSectorSize {
+			p.logicalSectorSize = t.LogicalSectorSize
+		}
+		if t.PhysicalSectorSize != 0 && p.physicalSectorSize != t.PhysicalSectorSize {
+			p.physicalSectorSize = t.PhysicalSectorSize
+		}
+	}
+}
+
 // GetPartitions get the partitions
 func (t *Table) GetPartitions() []part.Partition {
+	t.setPartitionSectorSizes()
 	// each Partition matches the part.Partition interface, but golang does not accept passing them in a slice
 	parts := make([]part.Partition, len(t.Partitions))
 	for i, p := range t.Partitions {

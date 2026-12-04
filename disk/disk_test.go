@@ -491,6 +491,65 @@ func TestCreateFilesystem(t *testing.T) {
 			t.Errorf("returned filesystem was unexpectedly nil")
 		}
 	})
+	t.Run("gpt partition with 4k sectors", func(t *testing.T) {
+		// the table is built in code, so the filesystem must still land at the
+		// partition start in 4096-byte sectors and read back after a reopen
+		const (
+			sectorSize = 4096
+			size       = 40 * 1024 * 1024
+		)
+		f, err := tmpDisk("")
+		if err != nil {
+			t.Fatalf("error creating new temporary disk: %v", err)
+		}
+		defer f.Close()
+
+		if keepTmpFiles {
+			defer os.Remove(f.Name())
+		} else {
+			fmt.Println(f.Name())
+		}
+		if err := f.Truncate(size); err != nil {
+			t.Fatalf("error resizing temporary disk: %v", err)
+		}
+
+		d := &disk.Disk{
+			Backend:           file.New(f, false),
+			LogicalBlocksize:  sectorSize,
+			PhysicalBlocksize: sectorSize,
+			Size:              size,
+		}
+		table := &gpt.Table{
+			LogicalSectorSize:  sectorSize,
+			PhysicalSectorSize: sectorSize,
+			Partitions: []*gpt.Partition{
+				{Index: 1, Start: 256, Size: 32 * 1024 * 1024, Type: gpt.LinuxFilesystem},
+			},
+		}
+		if err := d.Partition(table); err != nil {
+			t.Fatalf("error partitioning disk: %v", err)
+		}
+		if _, err := d.CreateFilesystem(disk.FilesystemSpec{Partition: 1, FSType: filesystem.TypeFat32}); err != nil {
+			t.Fatalf("error creating filesystem: %v", err)
+		}
+
+		reopened := &disk.Disk{
+			Backend:           file.New(f, true),
+			LogicalBlocksize:  sectorSize,
+			PhysicalBlocksize: sectorSize,
+			Size:              size,
+		}
+		if _, err := reopened.GetPartitionTable(); err != nil {
+			t.Fatalf("error reading partition table: %v", err)
+		}
+		fs, err := reopened.GetFilesystem(1)
+		if err != nil {
+			t.Fatalf("error reading filesystem back: %v", err)
+		}
+		if fs.Type() != filesystem.TypeFat32 {
+			t.Errorf("filesystem type %v, expected %v", fs.Type(), filesystem.TypeFat32)
+		}
+	})
 	t.Run("readonly", func(t *testing.T) {
 		d := &disk.Disk{
 			Backend: file.New(&testhelper.FileImpl{}, true),
