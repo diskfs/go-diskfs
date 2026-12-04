@@ -8,7 +8,9 @@ import (
 	iofs "io/fs"
 	"os"
 	"path"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -337,6 +339,109 @@ func TestFat12ReadAllReturnsExactSize(t *testing.T) {
 		if len(got) != size {
 			t.Errorf("size %d: ReadAll returned %d bytes", size, len(got))
 		}
+	}
+}
+
+// cappedReader reads at most max bytes per call from r.
+type cappedReader struct {
+	r   io.Reader
+	max int
+}
+
+func (c *cappedReader) Read(p []byte) (int, error) {
+	if len(p) > c.max {
+		p = p[:c.max]
+	}
+	return c.r.Read(p)
+}
+
+func TestFat12FragmentedFileReadsBack(t *testing.T) {
+	// Writing two files in turns interleaves their clusters, so reads have to
+	// follow the chain instead of reading one contiguous run.
+	_, fs := createFAT12(t, "FRAGMENT")
+	names := []string{"/a.bin", "/b.bin"}
+	contents := [][]byte{nil, nil}
+	for chunk := 0; chunk < 40; chunk++ {
+		for i, name := range names {
+			f, err := fs.OpenFile(name, os.O_CREATE|os.O_RDWR|os.O_APPEND)
+			if err != nil {
+				t.Fatalf("OpenFile(%q): %v", name, err)
+			}
+			data := bytes.Repeat([]byte{byte(chunk*2 + i)}, 700)
+			if _, err := f.Write(data); err != nil {
+				t.Fatalf("Write(%q): %v", name, err)
+			}
+			f.Close()
+			contents[i] = append(contents[i], data...)
+		}
+	}
+
+	f, err := fs.OpenFile(names[0], os.O_RDWR)
+	if err != nil {
+		t.Fatalf("OpenFile(%q): %v", names[0], err)
+	}
+	defer f.Close()
+	fatFile, ok := f.(*fat12.File)
+	if !ok {
+		t.Fatalf("OpenFile returned %T, want *fat12.File", f)
+	}
+	chain, err := fatFile.GetClusterChain()
+	if err != nil {
+		t.Fatalf("GetClusterChain: %v", err)
+	}
+	gaps := 0
+	for i := 1; i < len(chain); i++ {
+		if chain[i] != chain[i-1]+1 {
+			gaps++
+		}
+	}
+	if gaps == 0 {
+		t.Fatal("expected the cluster chain to be fragmented")
+	}
+
+	for i, name := range names {
+		for _, offset := range []int64{0, 1, 511, 512, 1000} {
+			for _, bufSize := range []int{1, 7, 512, 513, 1500, 64 << 10} {
+				f, err := fs.OpenFile(name, os.O_RDONLY)
+				if err != nil {
+					t.Fatalf("OpenFile(%q): %v", name, err)
+				}
+				if _, err := f.Seek(offset, io.SeekStart); err != nil {
+					t.Fatalf("Seek: %v", err)
+				}
+				got, err := io.ReadAll(&cappedReader{r: f, max: bufSize})
+				f.Close()
+				if err != nil {
+					t.Fatalf("%s from %d with %d byte reads: %v", name, offset, bufSize, err)
+				}
+				if !bytes.Equal(got, contents[i][offset:]) {
+					t.Errorf("%s from %d with %d byte reads: content mismatch", name, offset, bufSize)
+				}
+			}
+		}
+	}
+
+	// a handle that already read the file must see what it appends afterwards
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		t.Fatalf("Seek: %v", err)
+	}
+	if _, err := io.ReadAll(f); err != nil {
+		t.Fatalf("ReadAll: %v", err)
+	}
+	extra := bytes.Repeat([]byte{0xee}, 1300)
+	if _, err := f.Write(extra); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		t.Fatalf("Seek: %v", err)
+	}
+	got, err := io.ReadAll(f)
+	if err != nil {
+		t.Fatalf("ReadAll after append: %v", err)
+	}
+	want := slices.Concat(contents[0], extra)
+	if !bytes.Equal(got, want) {
+		t.Errorf("read after append: got %d bytes, want %d", len(got), len(want))
 	}
 }
 
@@ -999,4 +1104,83 @@ func TestFat12WriteWhileOtherFilesChange(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestFat12ReadAfterOtherHandleTruncates(t *testing.T) {
+	_, fs := createFAT12(t, "TRUNC")
+	ffs, ok := fs.(*fat12.FileSystem)
+	if !ok {
+		t.Fatalf("filesystem is %T, want *fat12.FileSystem", fs)
+	}
+	clusterSize := ffs.BytesPerCluster()
+	cluster := func(c byte) []byte { return bytes.Repeat([]byte{c}, clusterSize) }
+
+	// fragment the file around another one, so its chain is not contiguous
+	writeFile(t, fs, "/file", cluster('a'))
+	writeFile(t, fs, "/gap", cluster('g'))
+	appended, err := fs.OpenFile("/file", os.O_RDWR|os.O_APPEND)
+	if err != nil {
+		t.Fatalf("OpenFile: %v", err)
+	}
+	if _, err := appended.Write(cluster('b')); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	appended.Close()
+
+	reader, err := fs.OpenFile("/file", os.O_RDONLY)
+	if err != nil {
+		t.Fatalf("OpenFile: %v", err)
+	}
+	defer reader.Close()
+	if _, err := io.ReadAll(reader); err != nil {
+		t.Fatalf("ReadAll: %v", err)
+	}
+
+	if err := fs.Remove("/gap"); err != nil {
+		t.Fatalf("Remove: %v", err)
+	}
+	want := append(cluster('c'), cluster('d')...)
+	truncated, err := fs.OpenFile("/file", os.O_RDWR|os.O_TRUNC)
+	if err != nil {
+		t.Fatalf("OpenFile: %v", err)
+	}
+	if _, err := truncated.Write(want); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	truncated.Close()
+
+	if _, err := reader.Seek(0, io.SeekStart); err != nil {
+		t.Fatalf("Seek: %v", err)
+	}
+	got, err := io.ReadAll(reader)
+	if err != nil {
+		t.Fatalf("ReadAll: %v", err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Errorf("read %d bytes that differ from the %d written by the other handle", len(got), len(want))
+	}
+}
+
+func TestFat12ConcurrentReadsOfSameFile(t *testing.T) {
+	content := bytes.Repeat([]byte("ABCDEFGH"), 1024)
+	imgPath, fs := createFAT12(t, "CONCUR")
+	writeFile(t, fs, "/big.bin", content)
+	fs = reopenFAT12(t, imgPath)
+
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			f, err := fs.OpenFile("/big.bin", os.O_RDONLY)
+			if err != nil {
+				t.Errorf("OpenFile: %v", err)
+				return
+			}
+			defer f.Close()
+			got, err := io.ReadAll(f)
+			if err != nil || !bytes.Equal(got, content) {
+				t.Errorf("ReadAll returned %d bytes, %v, want %d bytes", len(got), err, len(content))
+			}
+		})
+	}
+	wg.Wait()
 }
