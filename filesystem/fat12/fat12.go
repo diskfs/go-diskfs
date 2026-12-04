@@ -9,6 +9,7 @@ import (
 	"os"
 	"path"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/diskfs/go-diskfs/backend"
@@ -47,6 +48,10 @@ type FileSystem struct {
 	// AfterWriteFAT, when non-nil, is called at the end of WriteFat. FAT32
 	// uses this to flush the FSInformationSector after every FAT change.
 	AfterWriteFAT func() error
+	// directories holds every directory read so far, by first cluster, so that
+	// open files and later calls all change the same copy of its entries.
+	directories   map[uint32]*Directory
+	directoriesMu sync.Mutex
 }
 
 // NewFileSystem constructs a FileSystem with caller-supplied table and layout
@@ -721,10 +726,14 @@ func (fs *FileSystem) Remove(pathname string) error {
 		return fmt.Errorf("failed to remove file %s: %v", pathname, err)
 	}
 	if _, err = fs.allocateSpace(uint64(parentDir.fileSize), parentDir.clusterLocation); err != nil {
+		fs.discardChanges(parentDir)
 		return fmt.Errorf("failed to allocate clusters: %v", err)
 	}
 	if err := fs.writeDirectoryEntries(parentDir); err != nil {
 		return err
+	}
+	if targetEntry.isSubdirectory {
+		fs.forgetDirectory(targetEntry.clusterLocation)
 	}
 	// The clusters are freed only once no directory entry points at them.
 	if err := fs.freeClusterChain(targetEntry.clusterLocation); err != nil {
@@ -763,6 +772,7 @@ func (fs *FileSystem) Rename(oldpath, newpath string) error {
 		return fmt.Errorf("failed to rename file %s: %v", oldpath, err)
 	}
 	if _, err = fs.allocateSpace(uint64(parentDir.fileSize), parentDir.clusterLocation); err != nil {
+		fs.discardChanges(parentDir)
 		return fmt.Errorf("failed to allocate clusters: %v", err)
 	}
 	return fs.writeDirectoryEntries(parentDir)
@@ -839,8 +849,8 @@ func (fs *FileSystem) SetRootDirLabel(volumeLabel string) error {
 		}
 	}
 	if labelEntry != nil {
-		labelEntry.filenameShort = volumeLabel[:8]
-		labelEntry.fileExtension = volumeLabel[8:11]
+		labelEntry.filenameShort = strings.TrimRight(volumeLabel[:8], " ")
+		labelEntry.fileExtension = strings.TrimRight(volumeLabel[8:11], " ")
 	} else {
 		if _, err = fs.mkLabel(rootDir, volumeLabel); err != nil {
 			return fmt.Errorf("failed to create volume label entry '%s': %w", volumeLabel, err)
@@ -896,23 +906,20 @@ func (fs *FileSystem) isRootCluster(clusterLocation uint32) bool {
 	return fs.rootDirMaxEntries > 0 && clusterLocation == 0
 }
 
-func (fs *FileSystem) readDirectory(dir *Directory) ([]*directoryEntry, error) {
+func (fs *FileSystem) readDirectory(dir *Directory) error {
 	// Fixed root directory for FAT12/16.
 	if fs.isRootCluster(dir.clusterLocation) {
 		size := fs.rootDirMaxEntries * 32
 		b := make([]byte, size)
 		if _, err := fs.backend.ReadAt(b, fs.rootDirOffset+fs.start); err != nil {
-			return nil, fmt.Errorf("could not read root directory: %w", err)
+			return fmt.Errorf("could not read root directory: %w", err)
 		}
-		if err := dir.entriesFromBytes(b); err != nil {
-			return nil, err
-		}
-		return dir.entries, nil
+		return dir.entriesFromBytes(b)
 	}
 	// Cluster-chain directory.
 	clusterList, err := fs.getClusterList(dir.clusterLocation)
 	if err != nil {
-		return nil, fmt.Errorf("could not read cluster list: %w", err)
+		return fmt.Errorf("could not read cluster list: %w", err)
 	}
 	byteCount := len(clusterList) * fs.bytesPerCluster
 	b := make([]byte, 0, byteCount)
@@ -922,13 +929,46 @@ func (fs *FileSystem) readDirectory(dir *Directory) ([]*directoryEntry, error) {
 		_, _ = fs.backend.ReadAt(tmp, clusterStart)
 		b = append(b, tmp...)
 	}
-	if err := dir.entriesFromBytes(b); err != nil {
-		return nil, err
-	}
-	return dir.entries, nil
+	return dir.entriesFromBytes(b)
 }
 
 func (fs *FileSystem) writeDirectoryEntries(dir *Directory) error {
+	err := fs.writeDirectory(dir)
+	if err != nil {
+		fs.discardChanges(dir)
+	}
+	return err
+}
+
+// discardChanges reads dir again from disk, so that a change that could not be
+// written is not written later with the next one. Entries that still match the
+// disk are kept, so open files stay attached to them.
+func (fs *FileSystem) discardChanges(dir *Directory) {
+	inMemory := dir.entries
+	if err := fs.readDirectory(dir); err != nil {
+		fs.forgetDirectory(dir.clusterLocation)
+		return
+	}
+	for i, onDisk := range dir.entries {
+		want, err := onDisk.toBytes()
+		if err != nil {
+			continue
+		}
+		for j, entry := range inMemory {
+			if entry == nil {
+				continue
+			}
+			if got, err := entry.toBytes(); err == nil && bytes.Equal(got, want) {
+				dir.entries[i] = entry
+				inMemory[j] = nil
+				break
+			}
+		}
+	}
+}
+
+// writeDirectory writes the entries of dir to disk, growing it if needed.
+func (fs *FileSystem) writeDirectory(dir *Directory) error {
 	// Fixed root directory for FAT12/16.
 	if fs.isRootCluster(dir.clusterLocation) {
 		b, err := dir.entriesToBytesFixed(fs.rootDirMaxEntries * 32)
@@ -1009,23 +1049,20 @@ func (fs *FileSystem) readDirWithMkdir(p string, doMake bool) (*Directory, []*di
 		// FAT32-style: use cluster 2.
 		rootCluster = fs.table.RootDirCluster()
 	}
-	currentDir := &Directory{
-		directoryEntry: directoryEntry{
-			clusterLocation: rootCluster,
-			isSubdirectory:  true,
-			filesystem:      fs,
-		},
-	}
-	entries, err := fs.readDirectory(currentDir)
+	currentDir, err := fs.directory(&directoryEntry{
+		clusterLocation: rootCluster,
+		isSubdirectory:  true,
+		filesystem:      fs,
+	})
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to read root directory: %w", err)
 	}
 	if p == "." {
-		return currentDir, entries, nil
+		return currentDir, currentDir.entries, nil
 	}
 	for i, subp := range paths {
-		found := false
-		for _, e := range entries {
+		var next *directoryEntry
+		for _, e := range currentDir.entries {
 			if e.isVolumeLabel {
 				continue
 			}
@@ -1036,11 +1073,10 @@ func (fs *FileSystem) readDirWithMkdir(p string, doMake bool) (*Directory, []*di
 				return nil, nil, fmt.Errorf("cannot create directory at %s since it is a file",
 					"/"+strings.Join(paths[0:i+1], "/"))
 			}
-			found = true
-			currentDir = &Directory{directoryEntry: *e}
+			next = e
 			break
 		}
-		if !found {
+		if next == nil {
 			if doMake {
 				subdirEntry, err := fs.mkSubdir(currentDir, subp)
 				if err != nil {
@@ -1064,23 +1100,50 @@ func (fs *FileSystem) readDirWithMkdir(p string, doMake bool) (*Directory, []*di
 					},
 				}
 				if err = fs.writeDirectoryEntries(dir); err != nil {
+					fs.discardChanges(currentDir)
 					return nil, nil, fmt.Errorf("error writing new directory entries: %w", err)
 				}
 				if err = fs.writeDirectoryEntries(currentDir); err != nil {
 					return nil, nil, fmt.Errorf("error writing directory entries: %w", err)
 				}
-				currentDir = &Directory{directoryEntry: *subdirEntry}
+				next = subdirEntry
 			} else {
 				return nil, nil, fmt.Errorf("path %s not found", "/"+strings.Join(paths[0:i+1], "/"))
 			}
 		}
-		entries, err = fs.readDirectory(currentDir)
+		currentDir, err = fs.directory(next)
 		if err != nil {
 			return nil, nil, fmt.Errorf("failed to read directory %s: %w",
 				"/"+strings.Join(paths[0:i+1], "/"), err)
 		}
 	}
-	return currentDir, entries, nil
+	return currentDir, currentDir.entries, nil
+}
+
+// directory returns the directory that entry points to, reading it from disk
+// only the first time.
+func (fs *FileSystem) directory(entry *directoryEntry) (*Directory, error) {
+	fs.directoriesMu.Lock()
+	defer fs.directoriesMu.Unlock()
+	if dir, ok := fs.directories[entry.clusterLocation]; ok {
+		return dir, nil
+	}
+	dir := &Directory{directoryEntry: *entry}
+	if err := fs.readDirectory(dir); err != nil {
+		return nil, err
+	}
+	if fs.directories == nil {
+		fs.directories = make(map[uint32]*Directory)
+	}
+	fs.directories[entry.clusterLocation] = dir
+	return dir, nil
+}
+
+// forgetDirectory drops the directory at cluster, so it is read again if used.
+func (fs *FileSystem) forgetDirectory(cluster uint32) {
+	fs.directoriesMu.Lock()
+	defer fs.directoriesMu.Unlock()
+	delete(fs.directories, cluster)
 }
 
 func (fs *FileSystem) allocateSpace(size uint64, previous uint32) ([]uint32, error) {

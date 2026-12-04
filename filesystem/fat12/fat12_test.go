@@ -529,6 +529,80 @@ func TestFat12RootDirOverflow(t *testing.T) {
 	}
 }
 
+func TestFat12CreateAfterRootDirFull(t *testing.T) {
+	imgPath, fs := createFAT12(t, "FULL")
+	open, err := fs.OpenFile("/open", os.O_CREATE|os.O_RDWR)
+	if err != nil {
+		t.Fatalf("OpenFile: %v", err)
+	}
+	if _, err := open.Write([]byte("first ")); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	created := 1
+	for ; ; created++ {
+		f, err := fs.OpenFile(fmt.Sprintf("/f%d", created), os.O_CREATE|os.O_RDWR)
+		if err != nil {
+			break
+		}
+		f.Close()
+	}
+	if _, err := open.Write([]byte("second")); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	open.Close()
+	if err := fs.Remove("/f1"); err != nil {
+		t.Fatalf("Remove: %v", err)
+	}
+	writeFile(t, fs, "/last", []byte("last"))
+
+	fs = reopenFAT12(t, imgPath)
+	entries, err := fs.ReadDir(".")
+	if err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
+	if len(entries) != created {
+		t.Errorf("%d entries, want %d", len(entries), created)
+	}
+	if got, err := fs.ReadFile("open"); err != nil || string(got) != "first second" {
+		t.Errorf("ReadFile(open) = %q, %v, want %q", got, err, "first second")
+	}
+}
+
+func TestFat12FailedChangesOnReadOnlyImage(t *testing.T) {
+	imgPath, fs := createFAT12(t, "READONLY")
+	if err := fs.Mkdir("/sub"); err != nil {
+		t.Fatalf("Mkdir: %v", err)
+	}
+	writeFile(t, fs, "/sub/a", []byte("a"))
+	writeFile(t, fs, "/sub/b", []byte("b"))
+
+	b, err := file.OpenFromPath(imgPath, true)
+	if err != nil {
+		t.Fatalf("open backend: %v", err)
+	}
+	fs, err = fat12.Read(b, floppy144, 0, 512)
+	if err != nil {
+		t.Fatalf("fat12.Read: %v", err)
+	}
+	if err := fs.Remove("/sub/a"); err == nil {
+		t.Error("Remove succeeded on a read-only image")
+	}
+	if err := fs.Rename("/sub/b", "/sub/c"); err == nil {
+		t.Error("Rename succeeded on a read-only image")
+	}
+	entries, err := fs.ReadDir("sub")
+	if err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
+	names := make([]string, 0, len(entries))
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	if want := []string{"a", "b"}; fmt.Sprint(names) != fmt.Sprint(want) {
+		t.Errorf("entries = %q, want %q", names, want)
+	}
+}
+
 // ── Reproducible build ────────────────────────────────────────────────────────
 
 func TestFat12Reproducible(t *testing.T) {
@@ -863,5 +937,66 @@ func TestFat12BackslashIsASeparator(t *testing.T) {
 	}
 	if want := []string{".:DEEP", "DEEP/A:RN"}; fmt.Sprint(names) != fmt.Sprint(want) {
 		t.Errorf("entries = %q, want %q", names, want)
+	}
+}
+
+// ── Open files ────────────────────────────────────────────────────────────────
+
+func TestFat12WriteWhileOtherFilesChange(t *testing.T) {
+	for _, dir := range []string{"/", "/sub/"} {
+		t.Run(dir, func(t *testing.T) {
+			imgPath, fs := createFAT12(t, "OPENFILES")
+			if err := fs.Mkdir("/sub"); err != nil {
+				t.Fatalf("Mkdir: %v", err)
+			}
+			writeFile(t, fs, dir+"removed", []byte("removed"))
+
+			open := func(name string) filesystem.File {
+				f, err := fs.OpenFile(dir+name, os.O_CREATE|os.O_RDWR)
+				if err != nil {
+					t.Fatalf("OpenFile(%q): %v", name, err)
+				}
+				return f
+			}
+			write := func(f filesystem.File, s string) {
+				if _, err := f.Write([]byte(s)); err != nil {
+					t.Fatalf("Write: %v", err)
+				}
+			}
+			log := open("log")
+			other := open("other")
+			write(log, "first ")
+			write(other, "other")
+			writeFile(t, fs, dir+"created", []byte("created"))
+			if err := fs.Remove(dir + "removed"); err != nil {
+				t.Fatalf("Remove: %v", err)
+			}
+			write(log, "second")
+			log.Close()
+			other.Close()
+
+			fs = reopenFAT12(t, imgPath)
+			entries, err := fs.ReadDir(readDirArg(dir))
+			if err != nil {
+				t.Fatalf("ReadDir: %v", err)
+			}
+			names := make([]string, 0, len(entries))
+			for _, e := range entries {
+				names = append(names, e.Name())
+			}
+			want := []string{"log", "other", "created"}
+			if dir == "/" {
+				want = append([]string{"sub"}, want...)
+			}
+			if fmt.Sprint(names) != fmt.Sprint(want) {
+				t.Errorf("entries = %q, want %q", names, want)
+			}
+			for name, want := range map[string]string{"log": "first second", "other": "other", "created": "created"} {
+				got, err := fs.ReadFile(strings.TrimPrefix(dir+name, "/"))
+				if err != nil || string(got) != want {
+					t.Errorf("ReadFile(%q) = %q, %v, want %q", name, got, err, want)
+				}
+			}
+		})
 	}
 }
