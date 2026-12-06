@@ -929,7 +929,9 @@ func (fs *FileSystem) readDirectory(dir *Directory) error {
 	for _, cluster := range clusterList {
 		clusterStart := fs.start + int64(fs.dataStart) + int64(cluster-2)*int64(fs.bytesPerCluster)
 		tmp := make([]byte, fs.bytesPerCluster)
-		_, _ = fs.backend.ReadAt(tmp, clusterStart)
+		if n, err := fs.backend.ReadAt(tmp, clusterStart); err != nil && n < len(tmp) {
+			return fmt.Errorf("could not read directory cluster %d: %w", cluster, err)
+		}
 		b = append(b, tmp...)
 	}
 	return dir.entriesFromBytes(b)
