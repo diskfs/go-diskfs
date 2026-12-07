@@ -1184,3 +1184,37 @@ func TestFat12ConcurrentReadsOfSameFile(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestFat12ReadErrorsOnTruncatedImage(t *testing.T) {
+	imgPath, fs := createFAT12(t, "SHORT")
+	writeFile(t, fs, "/file", bytes.Repeat([]byte("x"), 2048))
+	if err := fs.Mkdir("/dir"); err != nil {
+		t.Fatalf("Mkdir: %v", err)
+	}
+	f, err := fs.OpenFile("/file", os.O_RDONLY)
+	if err != nil {
+		t.Fatalf("OpenFile: %v", err)
+	}
+	fatFile, ok := f.(*fat12.File)
+	if !ok {
+		t.Fatalf("file is %T, want *fat12.File", f)
+	}
+	ranges, err := fatFile.GetDiskRanges()
+	if err != nil {
+		t.Fatalf("GetDiskRanges: %v", err)
+	}
+	f.Close()
+
+	// cut the image off where the file's data starts, before the directory's cluster
+	if err := os.Truncate(imgPath, int64(ranges[0].Offset)); err != nil {
+		t.Fatalf("Truncate: %v", err)
+	}
+	fs = reopenFAT12(t, imgPath)
+
+	if got, err := fs.ReadFile("file"); err == nil {
+		t.Errorf("ReadFile returned %d bytes and no error from a truncated image", len(got))
+	}
+	if entries, err := fs.ReadDir("dir"); err == nil {
+		t.Errorf("ReadDir returned %d entries and no error from a truncated image", len(entries))
+	}
+}

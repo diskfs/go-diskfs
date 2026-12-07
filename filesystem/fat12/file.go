@@ -170,8 +170,13 @@ func (fl *File) Read(b []byte) (int, error) {
 		}
 		toRead := min(int64(last-first+1)*clusterSize-within, left)
 		offset := int64(start) + int64(clusters[first]-2)*clusterSize + within
-		_, _ = file.ReadAt(b[totalRead:totalRead+int(toRead)], offset+fs.start)
-		totalRead += int(toRead)
+		n, err := file.ReadAt(b[totalRead:totalRead+int(toRead)], offset+fs.start)
+		totalRead += n
+		// ReadAt may return io.EOF with a full read, so only a short read is an error
+		if err != nil && n < int(toRead) {
+			fl.offset += int64(totalRead)
+			return totalRead, fmt.Errorf("unable to read file: %v", err)
+		}
 	}
 
 	fl.offset += int64(totalRead)
