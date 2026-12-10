@@ -414,6 +414,14 @@ func (fi *finalizeFileInfo) toJolietDirectory(fsm *FileSystem, jolietLocation, p
 	return d, nil
 }
 
+// padToBlocks returns b followed by zeros up to a whole number of blocks.
+func padToBlocks(b []byte, blocksize int) []byte {
+	if rem := len(b) % blocksize; rem > 0 {
+		return append(b[:len(b):len(b)], make([]byte, blocksize-rem)...)
+	}
+	return b
+}
+
 // calculateJolietDirectorySize calculates the byte size of a Joliet directory extent.
 func calculateJolietDirectorySize(d *Directory, blocksize int) int {
 	size := 0
@@ -904,6 +912,27 @@ func (fsm *FileSystem) Finalize(options FinalizeOptions) error {
 			}
 		}
 
+		// third pass: entries of subdirectories got the location and size of the
+		// ISO 9660 directory, so point them to the Joliet directory instead
+		jolietIndex := make(map[*finalizeFileInfo]int, len(dirs))
+		for i, d := range dirs {
+			jolietIndex[d] = i
+		}
+		for i, jd := range jolietDirs {
+			for _, child := range dirs[i].children {
+				j, ok := jolietIndex[child]
+				if !ok {
+					continue
+				}
+				for _, de := range jd.entries[2:] {
+					if de.isSubdirectory && de.filename == jolietFilename(child) {
+						de.location = jolietLocations[j]
+						de.size = jolietDirs[j].entries[0].size
+					}
+				}
+			}
+		}
+
 		// create Joliet path table
 		jolietPT := createJolietPathTable(dirs, jolietLocations)
 		jolietPathTableLBytes = jolietPT.toJolietLBytes()
@@ -959,18 +988,19 @@ func (fsm *FileSystem) Finalize(options FinalizeOptions) error {
 		}
 	}
 
-	// now write out the path tables, L & M
+	// now write out the path tables, L & M, padded to whole blocks, as a path table
+	// can be the last extent of the image
 	writeAt := int64(pathTableLLocation) * int64(blocksize)
-	_, _ = f.WriteAt(pathTableLBytes, writeAt)
+	_, _ = f.WriteAt(padToBlocks(pathTableLBytes, blocksize), writeAt)
 	writeAt = int64(pathTableMLocation) * int64(blocksize)
-	_, _ = f.WriteAt(pathTableMBytes, writeAt)
+	_, _ = f.WriteAt(padToBlocks(pathTableMBytes, blocksize), writeAt)
 
 	// write Joliet path tables
 	if options.Joliet {
 		writeAt = int64(jolietPathTableLLoc) * int64(blocksize)
-		_, _ = f.WriteAt(jolietPathTableLBytes, writeAt)
+		_, _ = f.WriteAt(padToBlocks(jolietPathTableLBytes, blocksize), writeAt)
 		writeAt = int64(jolietPathTableMLoc) * int64(blocksize)
-		_, _ = f.WriteAt(jolietPathTableMBytes, writeAt)
+		_, _ = f.WriteAt(padToBlocks(jolietPathTableMBytes, blocksize), writeAt)
 	}
 
 	var closeFiles []*os.File
@@ -1040,10 +1070,10 @@ func (fsm *FileSystem) Finalize(options FinalizeOptions) error {
 				return fmt.Errorf("failed to write content of %s to disk: %v", e.path, err)
 			}
 		}
-		// fill in
-		left := blocksize - (copied % blocksize)
-		if left > 0 {
-			b2 := make([]byte, left)
+		// fill in the rest of the last block; a file that fills it has nothing to
+		// fill, and writing a whole block would overwrite the next extent
+		if rem := copied % blocksize; rem > 0 {
+			b2 := make([]byte, blocksize-rem)
 			_, _ = f.WriteAt(b2, writeAt+int64(copied))
 		}
 	}
