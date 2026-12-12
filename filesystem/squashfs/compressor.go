@@ -243,21 +243,64 @@ type CompressorLz4 struct {
 	flags   map[lz4Flag]bool
 }
 
+// compress writes an LZ4 block, not an LZ4 frame: squashfs stores each block
+// as the output of LZ4_compress_default or, with lz4HighCompression,
+// LZ4_compress_HC, as mksquashfs writes and the Linux kernel reads it.
+// Incompressible input becomes a block of literals, which is longer than
+// the input, so that the caller stores the block uncompressed.
 func (c *CompressorLz4) compress(in []byte) ([]byte, error) {
-	var b bytes.Buffer
-	lz := lz4.NewWriter(&b)
-	if _, err := lz.Write(in); err != nil {
+	out := make([]byte, lz4.CompressBlockBound(len(in)))
+	var (
+		n   int
+		err error
+	)
+	if c.flags[lz4HighCompression] {
+		n, err = lz4.CompressBlockHC(in, out, lz4.Level9, nil, nil)
+	} else {
+		n, err = lz4.CompressBlock(in, out, nil)
+	}
+	if err != nil {
 		return nil, err
 	}
-	if err := lz.Close(); err != nil {
-		return nil, err
+	if n == 0 {
+		// Incompressible: a block of literals only, as LZ4_compress_default
+		// writes it. It is longer than the input, so the block is stored
+		// uncompressed.
+		return lz4Literals(in), nil
 	}
-	return b.Bytes(), nil
+	return out[:n], nil
 }
+
+// lz4Literals returns an LZ4 block that holds in as literals: a token with
+// the literal length, its extension bytes and the literals.
+func lz4Literals(in []byte) []byte {
+	out := make([]byte, 0, len(in)+len(in)/255+2)
+	n := len(in)
+	if n < 15 {
+		out = append(out, byte(n<<4))
+	} else {
+		out = append(out, 0xf0)
+		for n -= 15; n >= 255; n -= 255 {
+			out = append(out, 255)
+		}
+		out = append(out, byte(n))
+	}
+	return append(out, in...)
+}
+
+// decompress reads an LZ4 block of at most maxSize bytes.
 func (c *CompressorLz4) decompress(in []byte, maxSize int) ([]byte, error) {
-	b := bytes.NewReader(in)
-	lz := lz4.NewReader(b)
-	return readAllLimited(lz, maxSize)
+	out := make([]byte, maxSize)
+	n, err := lz4.UncompressBlock(in, out)
+	// The decoder reports a block that does not fit into maxSize bytes and a
+	// broken one alike; neither is a valid block of at most maxSize bytes.
+	if errors.Is(err, lz4.ErrInvalidSourceShortBuffer) {
+		return nil, fmt.Errorf("%w: more than %d bytes", ErrDecompressedTooLarge, maxSize)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("error decompressing: %w", err)
+	}
+	return out[:n], nil
 }
 func (c *CompressorLz4) loadOptions(b []byte) error {
 	expected := 8
@@ -281,7 +324,13 @@ func (c *CompressorLz4) loadOptions(b []byte) error {
 }
 func (c *CompressorLz4) optionsBytes() []byte {
 	b := make([]byte, 8)
-	binary.LittleEndian.PutUint32(b[0:4], c.version)
+	// Version 1 is the only one mksquashfs and the kernel read; the zero
+	// value of CompressorLz4 writes it too.
+	version := c.version
+	if version == 0 {
+		version = lz4version1
+	}
+	binary.LittleEndian.PutUint32(b[0:4], version)
 	var flags uint32
 	for _, f := range []lz4Flag{lz4HighCompression} {
 		if c.flags[f] {
