@@ -6,11 +6,13 @@
 //
 // It supports an EROFS on-disk-format subset with block sizes from 512 through
 // 65536 bytes, compact and extended inodes, uncompressed FLAT_PLAIN and
-// FLAT_INLINE data, and LZMA-compressed compact and full index layouts.
+// FLAT_INLINE data, and LZ4- and LZMA-compressed compact and full index
+// layouts. LZ4 data needs the lz4_0padding layout, which current mkfs.erofs
+// always writes and Linux 5.4 and later require.
 // Compressed reads support logical clusters larger than the filesystem block,
 // fragment tails, and shifted or interlaced incompressible extents.
 //
-// LZ4, Zstd, DEFLATE, chunked files, multi-device images, compressed inline
+// Zstd, DEFLATE, chunked files, multi-device images, compressed inline
 // tails, partial compressed references, 48-bit layouts, metaboxes, and long
 // xattr prefixes are unsupported. Recognizing the fragments/dedupe feature bit
 // does not imply support for every deduplication encoding. Physical compressed

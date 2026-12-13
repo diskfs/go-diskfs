@@ -47,6 +47,10 @@ for record in range(0, len(payload), 64 * 1024):
         seed = (seed * 1664525 + 1013904223) & 0xFFFFFFFF
         payload[offset:offset + 4] = seed.to_bytes(4, "little")
 (large / "test" / "path" / "file").write_bytes(payload)
+
+medium = work / "medium"
+(medium / "test" / "path").mkdir(parents=True)
+(medium / "test" / "path" / "file").write_bytes(payload[:1024 * 1024 + 1000])
 PY
 
 # Store common mkfs options for reuse through "$@" below.
@@ -59,3 +63,9 @@ mkfs.erofs "$@" -zlzma -Elegacy-compress \
     "$output_dir/full.erofs" "$work_dir/full"
 mkfs.erofs "$@" -zlzma -C1048576 -Efragments --workers=1 \
     "$output_dir/large.erofs" "$work_dir/large"
+mkfs.erofs "$@" -zlz4 \
+    "$output_dir/lz4.erofs" "$work_dir/full"
+mkfs.erofs "$@" -zlz4hc,12 -Elegacy-compress \
+    "$output_dir/lz4hc.erofs" "$work_dir/full"
+mkfs.erofs "$@" -zlz4 -C65536 -Efragments --workers=1 \
+    "$output_dir/lz4-pcluster.erofs" "$work_dir/medium"
