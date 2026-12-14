@@ -1561,6 +1561,10 @@ func calculateBlocks(size, blocksize int64) uint32 {
 }
 
 func calculateShortnameExtension(name string) (shortname, extension string) {
+	// a leading dot would leave a directory with an empty identifier; mkisofs and xorriso use '_'
+	if strings.HasPrefix(name, ".") {
+		name = "_" + name[1:]
+	}
 	parts := strings.SplitN(name, ".", 2)
 	shortname = parts[0]
 	if len(parts) > 1 {

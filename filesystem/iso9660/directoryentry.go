@@ -487,21 +487,15 @@ func (de *directoryEntry) getLocation(p string) (location, size uint32, err erro
 
 // Name() string       // base name of the file
 func (de *directoryEntry) Name() string {
-	name := de.filename
+	// an extension name (Rock Ridge NM) is the real name and is returned as is
 	if de.filesystem.suspEnabled {
 		for _, e := range de.filesystem.suspExtensions {
-			filename, err := e.GetFilename(de)
-			switch {
-			case err != nil:
-				continue
-			default:
-				name = filename
-				//nolint:staticcheck // redundant break, but we want this explicit
-				break
+			if filename, err := e.GetFilename(de); err == nil {
+				return filename
 			}
 		}
 	}
-	// check if we have an extension that overrides it
+	name := de.filename
 	// filenames should have the ';1' stripped off, as well as the leading or trailing '.'
 	if !de.IsDir() {
 		name = strings.TrimSuffix(name, ";1")
