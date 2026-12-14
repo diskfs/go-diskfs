@@ -968,3 +968,49 @@ func TestCreateAndReadFile(t *testing.T) {
 		t.Errorf("groupdescriptor.toBytes() mismatched, actual then expected\n%s", diffString)
 	}
 }
+
+// TestSquashfsReadLz4 reads images that mksquashfs compressed with lz4, with
+// and without -Xhc: their blocks are LZ4 blocks, not LZ4 frames.
+func TestSquashfsReadLz4(t *testing.T) {
+	sums, err := os.ReadFile("./testdata/lz4.md5sums")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, img := range []string{"./testdata/lz4.sqs", "./testdata/lz4hc.sqs"} {
+		t.Run(img, func(t *testing.T) {
+			f, err := os.Open(img)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Close()
+			fi, err := f.Stat()
+			if err != nil {
+				t.Fatal(err)
+			}
+			fs, err := squashfs.Read(file.New(f, true), fi.Size(), 0, 0)
+			if err != nil {
+				t.Fatalf("read %s: %v", img, err)
+			}
+			scanner := bufio.NewScanner(strings.NewReader(string(sums)))
+			for scanner.Scan() {
+				// md5sum, path, size
+				fields := strings.Fields(scanner.Text())
+				if len(fields) != 3 {
+					t.Fatalf("bad line %q", scanner.Text())
+				}
+				fh, err := fs.OpenFile(strings.TrimPrefix(fields[1], "./"), os.O_RDONLY)
+				if err != nil {
+					t.Fatalf("open %s: %v", fields[1], err)
+				}
+				h := md5.New() //nolint:gosec // MD5 is still fine for detecting file corruptions
+				n, err := io.Copy(h, fh)
+				if err != nil {
+					t.Fatalf("read %s: %v", fields[1], err)
+				}
+				if got := hex.EncodeToString(h.Sum(nil)); got != fields[0] || strconv.FormatInt(n, 10) != fields[2] {
+					t.Errorf("%s: md5 %s, size %d, expected %s, %s", fields[1], got, n, fields[0], fields[2])
+				}
+			}
+		})
+	}
+}

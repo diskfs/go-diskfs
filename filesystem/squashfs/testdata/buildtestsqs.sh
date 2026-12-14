@@ -99,3 +99,21 @@ done
 
 mksquashfs . /data/dir_read.sqs  -comp zstd -Xcompression-level 3 -b 4k -all-root
 EOF
+
+rm -f lz4.sqs lz4hc.sqs lz4.md5sums
+
+# Build small lz4 images with mksquashfs: squashfs stores LZ4 blocks, not
+# LZ4 frames.
+cat << "EOF" | docker run -i --rm -v $PWD:/data alpine:3.22
+set -e
+apk --update add squashfs-tools coreutils
+mkdir -p /build
+cd /build
+touch empty
+echo -n "x" > small
+seq 1 20000 > compressible
+dd if=/dev/urandom of=random bs=1k count=10
+mksquashfs . /data/lz4.sqs -comp lz4
+mksquashfs . /data/lz4hc.sqs -comp lz4 -Xhc
+find . -type f -exec sh -c 'md=$(md5sum "$0"); size=$(wc -c <"$0"); echo ${md} ${size}' {} \; > /data/lz4.md5sums
+EOF

@@ -173,20 +173,50 @@ func TestCompressionXz(t *testing.T) {
 	testCompressAndDecompress(t, &c, compressed)
 }
 func TestCompressionLz4(t *testing.T) {
-	compressed := []byte{
-		0x04, 0x22, 0x4d, 0x18, 0x64, 0x40, 0xa7, 0x64, 0x00, 0x00, 0x80, 0xde,
-		0xc9, 0x4e, 0xd0, 0xef, 0x19, 0xdb, 0x0a, 0x6a, 0x35, 0x26, 0x61, 0x86,
-		0x2d, 0xa0, 0x42, 0x18, 0xa8, 0x89, 0xe9, 0xc4, 0x7b, 0x1a, 0xc7, 0x85,
-		0x8e, 0xd6, 0x36, 0xd6, 0x83, 0x84, 0x21, 0xf4, 0x06, 0x38, 0x07, 0x7b,
-		0x33, 0x3f, 0x72, 0x4c, 0xae, 0xcd, 0xfd, 0xa0, 0xb0, 0x71, 0x2f, 0x64,
-		0x62, 0x62, 0x2f, 0xc3, 0x5f, 0xa1, 0x21, 0xc6, 0xbf, 0x2c, 0x39, 0xef,
-		0x56, 0x23, 0x61, 0xb0, 0x98, 0x84, 0xcd, 0x24, 0xc4, 0xbf, 0x30, 0xae,
-		0xd9, 0x9e, 0xb0, 0x7b, 0xc5, 0xa3, 0x8d, 0xf7, 0x4f, 0xb8, 0xdd, 0x7b,
-		0x77, 0xb6, 0x8c, 0x5a, 0x10, 0xa4, 0xce, 0xc2, 0x0a, 0x3d, 0x51, 0x23,
-		0x8c, 0x10, 0x1a, 0x00, 0x00, 0x00, 0x00, 0x0c, 0xda, 0x4b, 0x2b,
-	}
+	// An LZ4 block, as squashfs stores it: the input is incompressible, so
+	// LZ4_compress_default writes a token for 15+85 literals and the
+	// literals.
+	compressed := append([]byte{0xf0, 0x55}, testCompressUncompressed...)
 	c := CompressorLz4{}
 	testCompressAndDecompress(t, &c, compressed)
+
+	t.Run("compressible", func(t *testing.T) {
+		for _, c := range []*CompressorLz4{{}, {flags: map[lz4Flag]bool{lz4HighCompression: true}}} {
+			in := bytes.Repeat([]byte("squashfs lz4 block "), 1000)
+			out, err := c.compress(in)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(out) >= len(in) {
+				t.Errorf("%v: %d bytes compressed to %d", c.flags, len(in), len(out))
+			}
+			got, err := c.decompress(out, len(in))
+			if err != nil || !bytes.Equal(got, in) {
+				t.Errorf("%v: decompressed %d bytes, %v", c.flags, len(got), err)
+			}
+		}
+	})
+
+	t.Run("options of the zero value", func(t *testing.T) {
+		// mksquashfs and the kernel read version 1 only.
+		if got := (&CompressorLz4{}).optionsBytes(); !bytes.Equal(got, []byte{1, 0, 0, 0, 0, 0, 0, 0}) {
+			t.Errorf("options % x", got)
+		}
+	})
+
+	t.Run("literal lengths", func(t *testing.T) {
+		for _, n := range []int{0, 1, 14, 15, 16, 269, 270, 271, 1000} {
+			in := testCompressUncompressed
+			for len(in) < n {
+				in = append(in, testCompressUncompressed...)
+			}
+			in = in[:n]
+			got, err := c.decompress(lz4Literals(in), n)
+			if err != nil || !bytes.Equal(got, in) {
+				t.Errorf("%d literals: decompressed %d bytes, %v", n, len(got), err)
+			}
+		}
+	})
 }
 func TestCompressionZstd(t *testing.T) {
 	compressed := []byte{
