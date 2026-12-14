@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 
+	"github.com/pierrec/lz4/v4"
 	"github.com/ulikunitz/xz/lzma"
 )
 
@@ -19,6 +20,9 @@ type decodedExtent struct {
 
 func (f *FileSystem) parseCompressionConfig(s *superblock) error {
 	if s.featureIncompat&featureIncompatComprCfgs == 0 {
+		// Without compression configurations, LZ4 is the only algorithm and
+		// the field holds the LZ4 maximum distance instead, as in Linux.
+		s.availableComprAlgs = 1 << compressionLZ4
 		return nil
 	}
 	const allCompressionAlgorithms uint16 = (1 << 4) - 1
@@ -43,6 +47,9 @@ func (f *FileSystem) parseCompressionConfig(s *superblock) error {
 		if err := f.readAt(config, offset+2); err != nil {
 			return fmt.Errorf("unable to read compression configuration for algorithm %d: %w", algorithm, err)
 		}
+		if algorithm == compressionLZ4 && length != 14 {
+			return fmt.Errorf("invalid LZ4 configuration length %d", length)
+		}
 		if algorithm == compressionLZMA {
 			if length != 14 {
 				return fmt.Errorf("invalid LZMA configuration length %d", length)
@@ -62,6 +69,35 @@ func (f *FileSystem) parseCompressionConfig(s *superblock) error {
 		offset += int64(2 + length)
 	}
 	return nil
+}
+
+// decompressLZ4 decodes one LZ4 block of a physical cluster into exactly
+// decodedLength bytes. EROFS stores the block at the end of the cluster, after
+// zero padding of less than one filesystem block (the lz4_0padding feature);
+// the older layout without it, which Linux 5.4 and later do not read, is
+// rejected because the block length is not known.
+func (f *FileSystem) decompressLZ4(encoded []byte, decodedLength int64) ([]byte, error) {
+	if f.superblock.featureIncompat&featureIncompatLZ4Padding == 0 {
+		return nil, fmt.Errorf("LZ4 data without zero padding is not supported")
+	}
+	input := encoded
+	limit := min(len(input), int(f.blockSize()))
+	skip := 0
+	for skip < limit && input[skip] == 0 {
+		skip++
+	}
+	if skip == limit || decodedLength <= 0 {
+		return nil, fmt.Errorf("invalid LZ4 compressed data")
+	}
+	decoded := make([]byte, decodedLength)
+	n, err := lz4.UncompressBlock(input[skip:], decoded)
+	if err != nil {
+		return nil, fmt.Errorf("unable to decode LZ4 data: %w", err)
+	}
+	if int64(n) != decodedLength {
+		return nil, fmt.Errorf("unable to decode LZ4 data (%d/%d bytes)", n, decodedLength)
+	}
+	return decoded, nil
 }
 
 func (f *FileSystem) decompressLZMA(encoded []byte, decodedLength int64) ([]byte, error) {

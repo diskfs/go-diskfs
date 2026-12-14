@@ -2,7 +2,7 @@
 
 The fixtures were generated with `erofs-utils` 1.9.4 and can be read by tests
 without external tools. To regenerate them, install Python 3 and
-`mkfs.erofs` from `erofs-utils` 1.9.4 with LZMA support, then run:
+`mkfs.erofs` from `erofs-utils` 1.9.4 with LZ4 and LZMA support, then run:
 
 ```sh
 ./filesystem/erofs/testdata/generate.sh
@@ -36,12 +36,23 @@ a packed fragment tail. The read tests and streaming benchmark share this
 fixture so they run without `mkfs.erofs`, including in CI. Only regenerating
 fixtures requires external tools.
 
+`lz4.erofs` and `lz4hc.erofs` hold the same file as `full.erofs`, compressed
+with LZ4 and LZ4HC. `lz4.erofs` uses the compact index and has no compression
+configurations in its superblock; `lz4hc.erofs` uses the full index.
+
+`lz4-pcluster.erofs` contains `test/path/file`, the first 1 MiB and 1000 bytes
+of the `large.erofs` payload, compressed with LZ4 in 64 KiB physical clusters
+and a packed fragment tail.
+
 SHA-256:
 
 * `uncompressed.erofs`: `0528acf617874fc58673a6dc9cbba677b750c7e285fb40d353628bc7e319d55a`
 * `compressed.erofs`: `22faedd65c01aa91baa76aca52c523dd746d5585ffb5b0c6a02b93d0b913f279`
 * `full.erofs`: `352775b0e0b6561c6b51a8a9c5ca5924df7e4447325b183d8f1f670c77371e44`
 * `large.erofs`: `6bcf1b0eeaa8a65a3d439f16c751432575c750a8a1ed7984bd42e0d146d669a7`
+* `lz4.erofs`: `e272244a43fcd03e114fbd2799d52aabdd0ee4bb12960908e2f3b23aa0e8c20c`
+* `lz4hc.erofs`: `1c0348fa7ba3c1fe929dc971c5f0c9c1722f2ae12440fbfcad88fdc37b0bd66a`
+* `lz4-pcluster.erofs`: `f0c70b927a6926f0b058851fe558d701b1f4b6dde846b8b1df20b9a9c450f706`
 
 ## Streaming benchmark
 

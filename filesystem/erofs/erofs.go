@@ -336,10 +336,15 @@ func (f *FileSystem) readCompressedData(node *inode, b []byte, offset int64, cac
 			read += count
 			continue
 		}
-		if extent.algorithm != compressionLZMA {
+		var decoded []byte
+		switch extent.algorithm {
+		case compressionLZ4:
+			decoded, err = f.decompressLZ4(encoded, extent.logicalLength)
+		case compressionLZMA:
+			decoded, err = f.decompressLZMA(encoded, extent.logicalLength)
+		default:
 			return read, fmt.Errorf("unsupported compression algorithm %d for inode %d", extent.algorithm, node.nid)
 		}
-		decoded, err := f.decompressLZMA(encoded, extent.logicalLength)
 		if err != nil {
 			return read, err
 		}
