@@ -34,6 +34,13 @@ func slashPath(p string) string {
 	return strings.ReplaceAll(p, "\\", "/")
 }
 
+// isRoot reports whether dir and base, as path.Dir and path.Base return them, are
+// those of the root directory. That they are equal is not enough: they also are for
+// the file "a/a".
+func isRoot(dir, base string) bool {
+	return dir == base && (base == "/" || base == ".")
+}
+
 func splitPath(p string) []string {
 	ps := universalizePath(p)
 	parts := strings.Split(ps, "/")

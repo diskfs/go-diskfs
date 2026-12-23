@@ -561,6 +561,51 @@ func TestIso9660OpenFile(t *testing.T) {
 	})
 }
 
+// path.Dir and path.Base are equal for "BOOT/BOOT", as they are for the root directory.
+func TestIso9660OpenFileNamedLikeItsDirectory(t *testing.T) {
+	f, err := os.CreateTemp(t.TempDir(), "iso_same_name")
+	if err != nil {
+		t.Fatalf("failed to create tmpfile: %v", err)
+	}
+	defer f.Close()
+	b := file.New(f, false)
+	fs, err := iso9660.Create(b, 0, 0, 2048, t.TempDir())
+	if err != nil {
+		t.Fatalf("iso9660.Create: %v", err)
+	}
+	if err := fs.Mkdir("BOOT"); err != nil {
+		t.Fatalf("Mkdir: %v", err)
+	}
+	w, err := fs.OpenFile("BOOT/BOOT", os.O_CREATE|os.O_RDWR)
+	if err != nil {
+		t.Fatalf("OpenFile in the workspace: %v", err)
+	}
+	if _, err := w.Write([]byte("boot")); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	w.Close()
+	if err := fs.Finalize(iso9660.FinalizeOptions{}); err != nil {
+		t.Fatalf("Finalize: %v", err)
+	}
+
+	fs, err = iso9660.Read(b, 0, 0, 2048)
+	if err != nil {
+		t.Fatalf("iso9660.Read: %v", err)
+	}
+	r, err := fs.OpenFile("BOOT/BOOT", os.O_RDONLY)
+	if err != nil {
+		t.Fatalf("OpenFile in the image: %v", err)
+	}
+	if got, err := io.ReadAll(r); err != nil || string(got) != "boot" {
+		t.Errorf("content = %q, %v, want boot", got, err)
+	}
+	for _, root := range []string{".", "/"} {
+		if _, err := fs.OpenFile(root, os.O_RDONLY); err == nil {
+			t.Errorf("OpenFile(%q) succeeded", root)
+		}
+	}
+}
+
 func TestIso9660Finalize(t *testing.T) {
 	var createISOFilesystem = func(inDir, outputFileName string, rockRidge bool) error {
 		var LogicalBlocksize diskfs.SectorSize = 2048
