@@ -1045,6 +1045,57 @@ func TestFat12BackslashIsASeparator(t *testing.T) {
 	}
 }
 
+// ── Same name as the directory ────────────────────────────────────────────────
+
+// path.Dir and path.Base are equal for "BOOT/BOOT", as they are for the root directory.
+func TestFat12FileNamedLikeItsDirectory(t *testing.T) {
+	imgPath, fs := createFAT12(t, "SAMENAME")
+	ffs, ok := fs.(*fat12.FileSystem)
+	if !ok {
+		t.Fatalf("filesystem is %T, want *fat12.FileSystem", fs)
+	}
+	if err := fs.Mkdir("BOOT"); err != nil {
+		t.Fatalf("Mkdir: %v", err)
+	}
+	writeFile(t, fs, "BOOT/OTHER", []byte("other"))
+	writeFile(t, fs, "BOOT/BOOT", []byte("boot"))
+	if err := fs.Chtimes("BOOT/BOOT", time.Time{}, time.Time{}, time.Time{}); err != nil {
+		t.Errorf("Chtimes: %v", err)
+	}
+	if err := ffs.SetArchiveBit("BOOT/BOOT", true); err != nil {
+		t.Errorf("SetArchiveBit: %v", err)
+	}
+	if set, err := ffs.GetArchiveBit("BOOT/BOOT"); err != nil || !set {
+		t.Errorf("GetArchiveBit = %v, %v, want true", set, err)
+	}
+
+	fs = reopenFAT12(t, imgPath)
+	for name, want := range map[string]string{"BOOT/BOOT": "boot", "BOOT/OTHER": "other"} {
+		if got, err := fs.ReadFile(name); err != nil || string(got) != want {
+			t.Errorf("ReadFile(%q) = %q, %v, want %q", name, got, err, want)
+		}
+	}
+	if err := fs.Rename("BOOT/BOOT", "BOOT/NEW"); err != nil {
+		t.Errorf("Rename: %v", err)
+	}
+	if err := fs.Rename("BOOT/NEW", "BOOT/BOOT"); err != nil {
+		t.Errorf("Rename back: %v", err)
+	}
+	if err := fs.Remove("BOOT/BOOT"); err != nil {
+		t.Errorf("Remove: %v", err)
+	}
+	entries, err := fs.ReadDir("BOOT")
+	if err != nil || len(entries) != 1 || entries[0].Name() != "OTHER" {
+		t.Errorf("ReadDir after Remove = %v, %v, want OTHER", entries, err)
+	}
+
+	for _, root := range []string{".", "/"} {
+		if err := fs.Remove(root); err == nil {
+			t.Errorf("Remove(%q) succeeded", root)
+		}
+	}
+}
+
 // ── Open files ────────────────────────────────────────────────────────────────
 
 func TestFat12WriteWhileOtherFilesChange(t *testing.T) {

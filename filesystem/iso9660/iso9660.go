@@ -522,8 +522,8 @@ func (fsm *FileSystem) OpenFile(p string, flag int) (filesystem.File, error) {
 	dir := path.Dir(p)
 	filename := path.Base(p)
 
-	// if the dir == filename, then it is just /
-	if dir == filename {
+	// if the dir == filename, then it is just /, unless it is a file such as "a/a"
+	if dir == filename && (filename == "/" || filename == ".") {
 		return nil, fmt.Errorf("cannot open directory %s as file", p)
 	}
 
