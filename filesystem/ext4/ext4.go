@@ -1012,7 +1012,7 @@ func (fs *FileSystem) Symlink(oldpath, newpath string) error {
 		if err != nil {
 			return fmt.Errorf("could not allocate disk space for symlink %s: %w", newpath, err)
 		}
-		extentTreeParsed, metaBlocks, err := extendExtentTree(nil, newExtents, fs, nil)
+		extentTreeParsed, metaBlocks, err := (extentWriter{fs: fs}).extendExtentTree(nil, newExtents, nil)
 		if err != nil {
 			return fmt.Errorf("could not convert extents into tree for symlink %s: %w", newpath, err)
 		}
@@ -1985,7 +1985,7 @@ func (fs *FileSystem) initFile(inodeNumber, parentInodeNumber uint32, ft fileTyp
 		if err != nil {
 			return fmt.Errorf("could not allocate disk space: %w", err)
 		}
-		extentTreeParsed, _, err = extendExtentTree(nil, newExtents, fs, nil)
+		extentTreeParsed, _, err = (extentWriter{fs: fs}).extendExtentTree(nil, newExtents, nil)
 		if err != nil {
 			return fmt.Errorf("could not convert extents into tree: %w", err)
 		}

@@ -901,3 +901,43 @@ func TestCopyFileUnalignedChunkFragmented(t *testing.T) {
 		t.Errorf("copied data mismatch")
 	}
 }
+
+func TestWriteExtentBlockChecksums(t *testing.T) {
+	for _, tool := range []string{"mkfs.ext4", "e2fsck"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skip(err)
+		}
+	}
+	const size = 64 * MB
+	image, f := testCreateEmptyFile(t, size)
+	defer f.Close()
+	runE2fsTool(t, exec.Command("mkfs.ext4", "-q", "-F", "-b", "1024", "-O", "metadata_csum", image))
+	fs, err := Read(file.New(f, false), size, 0, 512)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := fs.OpenFile("/data", os.O_CREATE|os.O_RDWR)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer out.Close()
+
+	// The checksum covers the inode generation, which is zero for files created here.
+	inode := out.(*File).inode
+	inode.nfsFileVersion = 0x1234abcd
+	if err := fs.writeInode(inode); err != nil {
+		t.Fatal(err)
+	}
+
+	// The fifth extent needs an external leaf. With 84 entries per leaf,
+	// 220 single-block writes also force the inode's four pointers to split.
+	block := bytes.Repeat([]byte{0xab}, 1024)
+	for i := 1; i <= 220; i++ {
+		if _, err := out.Write(block); err != nil {
+			t.Fatal(err)
+		}
+		if i == 5 || i == 6 || i == 220 {
+			runE2fsTool(t, exec.Command("e2fsck", "-fn", image))
+		}
+	}
+}
