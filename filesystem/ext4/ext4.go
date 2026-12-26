@@ -7,6 +7,7 @@ import (
 	"io"
 	iofs "io/fs"
 	"math"
+	"math/bits"
 	"os"
 	"path"
 	"sort"
@@ -362,9 +363,6 @@ func Create(b backend.Storage, size, start, sectorsize int64, p *Params) (*FileS
 	// how many block groups do we have?
 	blockGroups := (numblocks + int64(blocksPerGroup) - 1) / int64(blocksPerGroup)
 
-	// track how many free blocks we have
-	freeBlocks := numblocks
-
 	// cluster semantics
 	var clusterSize int64
 	var clustersPerGroup uint32
@@ -414,6 +412,24 @@ func Create(b backend.Storage, size, start, sectorsize int64, p *Params) (*FileS
 		align = 8
 	}
 	inodesPerGroup := (raw + align - 1) / align * align
+
+	// leave out the last group if the metadata that belongs in it does not fit
+	if tail := numblocks % int64(blocksPerGroup); tail > 0 && blockGroups > 1 {
+		blocksInLastGroup := tail
+		if blocksize == uint32(KB) {
+			blocksInLastGroup-- // the first group starts at block 1
+		}
+		if blocksInLastGroup < lastGroupMetadataBlocks(p, &fflags, blockGroups, inodesPerGroup*inodeSize, blocksize) {
+			numblocks -= tail
+			blockGroups--
+			// keep the number of inodes, as far as the inode bitmaps of one block allow
+			raw = (int64(inodeCount) + blockGroups - 1) / blockGroups
+			inodesPerGroup = min((raw+align-1)/align*align, int64(blocksize)*8)
+		}
+	}
+
+	// track how many free blocks we have
+	freeBlocks := numblocks
 
 	inodeCount = uint32(inodesPerGroup * blockGroups)
 
@@ -601,27 +617,11 @@ func Create(b backend.Storage, size, start, sectorsize int64, p *Params) (*FileS
 		}
 	}
 
-	// which blocks have superblock and GDT?
-	var (
-		backupSuperblocks            []int64
-		backupSuperblockGroupsSparse [2]uint32
-	)
-	//  0 - primary
-	//  ?? - backups
-	switch p.SparseSuperVersion {
-	case 2:
+	var backupSuperblockGroupsSparse [2]uint32
+	if p.SparseSuperVersion == 2 {
 		// backups in first and last block group
 		backupSuperblockGroupsSparse = [2]uint32{0, uint32(blockGroups) - 1}
-		backupSuperblocks = []int64{0, 1, blockGroups - 1}
-	default:
-		backupSuperblockGroups := calculateBackupSuperblockGroups(blockGroups)
-		backupSuperblocks = []int64{0}
-		for _, bg := range backupSuperblockGroups {
-			backupSuperblocks = append(backupSuperblocks, bg*int64(blocksPerGroup)+int64(firstDataBlock))
-		}
 	}
-
-	freeBlocks -= int64(len(backupSuperblocks))
 
 	// create the superblock - MUST ADD IN OPTIONS
 	now, epoch := time.Now(), time.Unix(0, 0)
@@ -707,6 +707,17 @@ func Create(b backend.Storage, size, start, sectorsize int64, p *Params) (*FileS
 		projectQuotaInode:            projectQuotaInode,
 		logGroupsPerFlex:             uint64(1 << logGroupsPerFlex),
 	}
+
+	// which blocks have superblock and GDT?
+	//  0 - primary
+	//  ?? - backups, in the groups where the layout reserves space for them
+	backupSuperblocks := []int64{0}
+	for bg := int64(1); bg < blockGroups; bg++ {
+		if sb.hasSuperblock(uint64(bg)) {
+			backupSuperblocks = append(backupSuperblocks, bg*int64(blocksPerGroup)+int64(firstDataBlock))
+		}
+	}
+	sb.freeBlocks -= uint64(len(backupSuperblocks))
 
 	gdt := buildGroupDescriptorsFromSuperblock(&sb)
 	// Make SubStorage Backend
@@ -889,7 +900,9 @@ func Read(b backend.Storage, size, start, sectorsize int64) (*FileSystem, error)
 	//  ?? - backups
 	backupSuperblocks := []int64{0}
 	for _, bg := range sb.backupSuperblockBlockGroups {
-		backupSuperblocks = append(backupSuperblocks, int64(bg*sb.blocksPerGroup))
+		if bg != 0 && sb.hasSuperblock(uint64(bg)) {
+			backupSuperblocks = append(backupSuperblocks, int64(bg)*int64(sb.blocksPerGroup)+int64(sb.firstDataBlock))
+		}
 	}
 
 	return &FileSystem{
@@ -2466,6 +2479,26 @@ func (fs *FileSystem) readBlockBitmap(group int) (*bitmap.Bitmap, error) {
 		return nil, fmt.Errorf("block group %d does not exist", group)
 	}
 	gd := fs.groupDescriptors.descriptors[group]
+	if fs.superblock.blocksPerGroup > fs.superblock.blockSize*8 {
+		return nil, fmt.Errorf("block group %d exceeds the block bitmap capacity", group)
+	}
+	if gd.flags.blockBitmapUninitialized {
+		// BLOCK_UNINIT leaves the on-disk bytes undefined. Reconstruct the
+		// fixed metadata and padding just as we do when creating a group.
+		bm, err := fs.buildBlockBitmapForGroup(group, &gd, fs.superblock.blockGroupCount())
+		if err != nil {
+			return nil, err
+		}
+		// Never allocate from a layout we couldn't reconstruct faithfully.
+		free := 0
+		for _, b := range bm.ToBytes() {
+			free += bits.OnesCount8(^b)
+		}
+		if uint32(free) != gd.freeBlocks {
+			return nil, fmt.Errorf("block group %d: reconstructed %d free blocks, descriptor reports %d", group, free, gd.freeBlocks)
+		}
+		return bm, nil
+	}
 	bitmapLocation := gd.blockBitmapLocation
 	b := make([]byte, fs.superblock.blockSize)
 	offset := int64(bitmapLocation * uint64(fs.superblock.blockSize))
@@ -2482,7 +2515,7 @@ func (fs *FileSystem) readBlockBitmap(group int) (*bitmap.Bitmap, error) {
 	return bs, nil
 }
 
-// writeBlockBitmap write the inode bitmap to the disk.
+// writeBlockBitmap writes the block bitmap to disk.
 func (fs *FileSystem) writeBlockBitmap(bm *bitmap.Bitmap, group int) error {
 	if group >= len(fs.groupDescriptors.descriptors) {
 		return fmt.Errorf("block group %d does not exist", group)
@@ -2503,8 +2536,9 @@ func (fs *FileSystem) writeBlockBitmap(bm *bitmap.Bitmap, group int) error {
 		return fmt.Errorf("wrote %d bytes instead of expected %d for block bitmap of block group %d", wrote, fs.superblock.blockSize, gd.number)
 	}
 
-	// recompute block bitmap checksum in the group descriptor
-	gd.blockBitmapChecksum = bitmapChecksum(b, fs.superblock.checksumSeed)
+	// Publish the initialized bitmap only after the full write succeeds.
+	gd.flags.blockBitmapUninitialized = false
+	gd.blockBitmapChecksum = bitmapChecksum(b[:fs.superblock.blocksPerGroup/8], fs.superblock.checksumSeed)
 
 	return nil
 }
@@ -2860,24 +2894,76 @@ func (fs *FileSystem) markBlockBitmapPadding(blockBitmap *bitmap.Bitmap, groupIn
 	return nil
 }
 
-func (fs *FileSystem) markSuperBackupMetadata(blockBitmap *bitmap.Bitmap, groupIndex int, groupCount uint64) error {
-	// Check if this group has superblock backup
-	hasSuperBackup := false
-	firstMetaBG := fs.superblock.firstMetablockGroup
+// hasSuperblock reports whether a group starts with the superblock or a backup of it.
+func (sb *superblock) hasSuperblock(group uint64) bool {
 	switch {
-	case groupIndex == 0 || groupIndex == 1:
-		hasSuperBackup = true
-	case firstMetaBG > 0:
-		hasSuperBackup = uint64(groupIndex) >= uint64(firstMetaBG) && (uint64(groupIndex)%uint64(firstMetaBG)) == 0
+	case sb.features.sparseSuperBlockV2:
+		backups := sb.backupSuperblockBlockGroups
+		return group == 0 || group == uint64(backups[0]) || group == uint64(backups[1])
+	case sb.features.sparseSuperblock:
+		return checkSuperBackup(group)
 	default:
-		hasSuperBackup = checkSuperBackup(uint64(groupIndex))
+		return true
 	}
+}
 
-	metaBlocks := uint64(0)
-	if hasSuperBackup {
-		gdtBlocks := (groupCount*uint64(fs.superblock.groupDescriptorSize) + uint64(fs.superblock.blockSize) - 1) / uint64(fs.superblock.blockSize)
-		metaBlocks = 1 + gdtBlocks + uint64(fs.superblock.reservedGDTBlocks)
+// lastGroupMetadataBlocks counts the blocks that Create needs in the last group,
+// at least one.
+func lastGroupMetadataBlocks(p *Params, fflags *featureFlags, blockGroups, inodeTableSize int64, blocksize uint32) int64 {
+	last := uint64(blockGroups) - 1
+	sb := superblock{features: *fflags, blockSize: blocksize, groupDescriptorSize: groupDescriptorSize}
+	if fflags.fs64Bit {
+		sb.groupDescriptorSize = groupDescriptorSize64Bit
 	}
+	if fflags.reservedGDTBlocksForExpansion {
+		sb.reservedGDTBlocks = uint16(gdtMaxReservedBlocks)
+	}
+	if p.SparseSuperVersion == 2 {
+		sb.backupSuperblockBlockGroups[1] = uint32(last)
+	}
+	blocks := int64(sb.groupPrefixBlocks(last, uint64(blockGroups)))
+
+	// with flex_bg, the first group of a flex group has the bitmaps and inode tables of all its groups
+	flexSize := uint64(1)
+	if fflags.flexBlockGroups {
+		flexSize = 1 << defaultLogGroupsPerFlex
+		if p.LogFlexBlockGroups > 0 {
+			flexSize = 1 << p.LogFlexBlockGroups
+		}
+	}
+	if last%flexSize == 0 {
+		blocks += 2 + (inodeTableSize+int64(blocksize)-1)/int64(blocksize)
+	}
+	return max(blocks, 1)
+}
+
+// groupPrefixBlocks counts the superblock, descriptor table and reserved
+// descriptor blocks preceding the bitmaps and inode tables in a group.
+func (sb *superblock) groupPrefixBlocks(group, groupCount uint64) uint64 {
+	hasSuper := sb.hasSuperblock(group)
+	var metaBlocks uint64
+	if hasSuper {
+		metaBlocks++
+	}
+	perBlock := uint64(sb.blockSize) / uint64(sb.groupDescriptorSize)
+	if sb.features.metaBlockGroups && group/perBlock >= uint64(sb.firstMetablockGroup) {
+		// Each metablock group stores one descriptor block in its first,
+		// second and last groups, independently of superblock placement.
+		if pos := group % perBlock; pos == 0 || pos == 1 || pos == perBlock-1 {
+			metaBlocks++
+		}
+	} else if hasSuper {
+		gdtBlocks := (groupCount + perBlock - 1) / perBlock
+		if sb.features.metaBlockGroups {
+			gdtBlocks = uint64(sb.firstMetablockGroup)
+		}
+		metaBlocks += gdtBlocks + uint64(sb.reservedGDTBlocks)
+	}
+	return metaBlocks
+}
+
+func (fs *FileSystem) markSuperBackupMetadata(blockBitmap *bitmap.Bitmap, groupIndex int, groupCount uint64) error {
+	metaBlocks := fs.superblock.groupPrefixBlocks(uint64(groupIndex), groupCount)
 	// Mark superblock and GDT blocks as used
 	for j := uint64(0); j < metaBlocks; j++ {
 		if err := setBitmapOrErr(blockBitmap, int(j), fmt.Sprintf("group %d metadata", groupIndex)); err != nil {
@@ -2922,12 +3008,11 @@ func (fs *FileSystem) markFlexMetadataBlocks(blockBitmap *bitmap.Bitmap, groupIn
 		inodeTableEnd := inodeTableStart + inodeTableBlocks
 
 		// Mark all blocks of the inode table that fall in this group's range
-		for block := inodeTableStart; block < inodeTableEnd; block++ {
-			if block >= firstBlockOfGroup && block < firstBlockOfGroup+uint64(fs.superblock.blocksPerGroup) {
-				blockOffset := block - firstBlockOfGroup
-				if err := setBitmapOrErr(blockBitmap, int(blockOffset), fmt.Sprintf("group %d inode table", groupIndex)); err != nil {
-					return err
-				}
+		end := min(inodeTableEnd, firstBlockOfGroup+uint64(fs.superblock.blocksPerGroup))
+		for block := max(inodeTableStart, firstBlockOfGroup); block < end; block++ {
+			blockOffset := block - firstBlockOfGroup
+			if err := setBitmapOrErr(blockBitmap, int(blockOffset), fmt.Sprintf("group %d inode table", groupIndex)); err != nil {
+				return err
 			}
 		}
 	}
@@ -3028,7 +3113,7 @@ func (fs *FileSystem) initGroupDescriptorTables() error {
 		if count != len(blockBitmapBytes) {
 			return fmt.Errorf("wrote %d bytes of block bitmap for group %d instead of expected %d", count, i, len(blockBitmapBytes))
 		}
-		gd.blockBitmapChecksum = bitmapChecksum(blockBitmapBytes, fs.superblock.checksumSeed)
+		gd.blockBitmapChecksum = bitmapChecksum(blockBitmapBytes[:fs.superblock.blocksPerGroup/8], fs.superblock.checksumSeed)
 
 		// Write inode bitmap
 		inodeBitmapBytes := inodeBitmap.ToBytes()
@@ -3239,9 +3324,6 @@ func buildGroupDescriptorsFromSuperblock(sb *superblock) groupDescriptors {
 	groups := int((sb.blockCount + blocksPerGroup - 1) / blocksPerGroup)
 	descSize := sb.groupDescriptorSize
 
-	useMetaBg := sb.features.metaBlockGroups
-	firstMetaBg := uint64(sb.firstMetablockGroup)
-
 	useFlexBg := sb.features.flexBlockGroups
 	flexSize := uint64(1)
 	if useFlexBg {
@@ -3256,42 +3338,8 @@ func buildGroupDescriptorsFromSuperblock(sb *superblock) groupDescriptors {
 		d.size = descSize
 
 		firstBlockOfGroup := uint64(sb.firstDataBlock) + uint64(g)*blocksPerGroup
-		// Determine if this group holds a SB+GDT backup.
-		hasSuperBackup := false
-		if useMetaBg {
-			hasSuperBackup = uint64(g) >= firstMetaBg && (uint64(g)%firstMetaBg) == 0
-		} else {
-			hasSuperBackup = checkSuperBackup(uint64(g))
-		}
-
-		// Metadata overhead in this group.
-		metaBlocks := uint64(0)
-		if hasSuperBackup {
-			gdtBlocks :=
-				(uint64(groups)*uint64(descSize) + uint64(sb.blockSize) - 1) /
-					uint64(sb.blockSize)
-			metaBlocks = 1 + gdtBlocks + uint64(sb.reservedGDTBlocks)
-		}
-
-		// flex_bg owner group
+		metaBlocks := sb.groupPrefixBlocks(uint64(g), uint64(groups))
 		flexOwner := (uint64(g) / flexSize) * flexSize
-
-		// Calculate metadata blocks for the flex owner
-		flexOwnerMetaBlocks := uint64(0)
-		if useFlexBg {
-			flexOwnerHasSuperBackup := false
-			if useMetaBg {
-				flexOwnerHasSuperBackup = flexOwner >= firstMetaBg && (flexOwner%firstMetaBg) == 0
-			} else {
-				flexOwnerHasSuperBackup = checkSuperBackup(flexOwner)
-			}
-			if flexOwnerHasSuperBackup {
-				gdtBlocks :=
-					(uint64(groups)*uint64(descSize) + uint64(sb.blockSize) - 1) /
-						uint64(sb.blockSize)
-				flexOwnerMetaBlocks = 1 + gdtBlocks + uint64(sb.reservedGDTBlocks)
-			}
-		}
 
 		// Base block numbers
 		// When there's a superblock backup in the flex owner, metadata includes:
@@ -3301,7 +3349,7 @@ func buildGroupDescriptorsFromSuperblock(sb *superblock) groupDescriptors {
 
 		if useFlexBg {
 			flexOwnerStart := uint64(sb.firstDataBlock) + flexOwner*blocksPerGroup
-			bitmapBase := flexOwnerStart + flexOwnerMetaBlocks
+			bitmapBase := flexOwnerStart + sb.groupPrefixBlocks(flexOwner, uint64(groups))
 			perGroupMeta := uint64(2) + inodeTableBlocks
 			groupInFlex := uint64(g) - flexOwner
 
