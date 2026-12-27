@@ -923,7 +923,11 @@ func TestWriteExtentBlockChecksums(t *testing.T) {
 	defer out.Close()
 
 	// The checksum covers the inode generation, which is zero for files created here.
-	inode := out.(*File).inode
+	extentFile, ok := out.(*File)
+	if !ok {
+		t.Fatalf("expected *File, got %T", out)
+	}
+	inode := extentFile.inode
 	inode.nfsFileVersion = 0x1234abcd
 	if err := fs.writeInode(inode); err != nil {
 		t.Fatal(err)
