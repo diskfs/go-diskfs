@@ -28,6 +28,25 @@ func TestAllocateUninitializedBlockBitmap(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			// Newer mke2fs initializes the bitmap of groups with a backup
+			// superblock. Reproduce the layout made by older versions.
+			if gd := fs.groupDescriptors.descriptors[1]; !gd.flags.blockBitmapUninitialized {
+				if _, err := exec.LookPath("debugfs"); err != nil {
+					t.Skip(err)
+				}
+				gd.flags.blockBitmapUninitialized = true
+				cmd := exec.Command("debugfs", "-w", "-f", "-", image)
+				cmd.Stdin = strings.NewReader(fmt.Sprintf("set_bg 1 flags %#x\nset_bg 1 checksum calc\n", gd.flags.toInt()))
+				runE2fsTool(t, cmd)
+				if _, err := f.WriteAt(make([]byte, 1024), int64(gd.blockBitmapLocation)*1024); err != nil {
+					t.Fatal(err)
+				}
+				runE2fsTool(t, exec.Command("e2fsck", "-fn", image))
+				fs, err = Read(file.New(f, false), size, 0, 512)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
 			gd := fs.groupDescriptors.descriptors[1]
 			if !gd.flags.blockBitmapUninitialized {
 				t.Fatal("expected group 1 to have an uninitialized block bitmap")
