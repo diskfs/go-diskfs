@@ -376,22 +376,27 @@ func parseExtents(b []byte, blocksize, start, count uint32) (extentBlockFinder, 
 	return ret, nil
 }
 
+// extentWriter carries the owning inode's checksum seed through tree splits.
+type extentWriter struct {
+	fs       *FileSystem
+	checksum checksummer
+}
+
 // extendExtentTree extends extent tree with a slice of new extents
 // if the existing tree is nil, create a new one.
 // For example, if the input is an extent tree - like the kind found in an inode - and you want to add more extents to it,
 // you add the provided extents, and it expands the tree, including creating new internal nodes and writing them to disk, as needed.
 // Returns the updated tree, the number of metadata blocks allocated for extent tree nodes, and any error.
-
-func extendExtentTree(existing extentBlockFinder, added *extents, fs *FileSystem, parent *extentInternalNode) (extentBlockFinder, uint64, error) {
+func (w extentWriter) extendExtentTree(existing extentBlockFinder, added *extents, parent *extentInternalNode) (extentBlockFinder, uint64, error) {
 	// Check if existing is a leaf or internal node
 	switch node := existing.(type) {
 	case *extentLeafNode:
-		return extendLeafNode(node, added, fs, parent)
+		return w.extendLeafNode(node, added, parent)
 	case *extentInternalNode:
-		return extendInternalNode(node, added, fs, parent)
+		return w.extendInternalNode(node, added, parent)
 	case nil:
 		// brand new extent tree. The root is in the inode, which has a max of 4 extents.
-		result, err := createRootExtentTree(added, fs)
+		result, err := createRootExtentTree(added, w.fs)
 		return result, 0, err
 	default:
 		return nil, 0, fmt.Errorf("unsupported extentBlockFinder type")
@@ -417,7 +422,7 @@ func createRootExtentTree(added *extents, fs *FileSystem) (extentBlockFinder, er
 	return nil, fmt.Errorf("cannot create root internal node")
 }
 
-func extendLeafNode(node *extentLeafNode, added *extents, fs *FileSystem, parent *extentInternalNode) (extentBlockFinder, uint64, error) {
+func (w extentWriter) extendLeafNode(node *extentLeafNode, added *extents, parent *extentInternalNode) (extentBlockFinder, uint64, error) {
 	// Check if the leaf node has enough space for the added extents
 	if len(node.extents)+len(*added) <= int(node.max) {
 		// Simply append the extents if there's enough space
@@ -425,7 +430,7 @@ func extendLeafNode(node *extentLeafNode, added *extents, fs *FileSystem, parent
 		node.entries = uint16(len(node.extents))
 
 		// Write the updated node back to the disk
-		err := writeNodeToDisk(node, fs, parent)
+		err := w.writeNodeToDisk(node, parent)
 		if err != nil {
 			return nil, 0, err
 		}
@@ -442,7 +447,7 @@ func extendLeafNode(node *extentLeafNode, added *extents, fs *FileSystem, parent
 		// If all extents fit in a single non-root leaf node, create one leaf + internal root
 		// This avoids unnecessarily splitting into two nodes
 		if uint32(totalExtents) <= maxEntriesNonRoot {
-			newLeaf, metaBlocks, err := promoteLeafToChild(node, added, fs)
+			newLeaf, metaBlocks, err := w.promoteLeafToChild(node, added)
 			if err != nil {
 				return nil, 0, err
 			}
@@ -451,7 +456,7 @@ func extendLeafNode(node *extentLeafNode, added *extents, fs *FileSystem, parent
 		}
 
 		// Otherwise split the node
-		newNodes, metaBlocks, err := splitLeafNode(node, added, fs)
+		newNodes, metaBlocks, err := w.splitLeafNode(node, added)
 		if err != nil {
 			return nil, 0, err
 		}
@@ -466,7 +471,7 @@ func extendLeafNode(node *extentLeafNode, added *extents, fs *FileSystem, parent
 	}
 
 	// If not enough space in a non-root node, split it
-	newNodes, splitMetaBlocks, err := splitLeafNode(node, added, fs)
+	newNodes, splitMetaBlocks, err := w.splitLeafNode(node, added)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -526,7 +531,7 @@ func replaceExtentChild(parent *extentInternalNode, old extentBlockFinder, repla
 	return fmt.Errorf("could not find old child in parent during extent node split")
 }
 
-func splitLeafNode(node *extentLeafNode, added *extents, fs *FileSystem) ([]*extentLeafNode, uint64, error) {
+func (w extentWriter) splitLeafNode(node *extentLeafNode, added *extents) ([]*extentLeafNode, uint64, error) {
 	// Combine existing and new extents
 	allExtents := node.extents
 	allExtents = append(allExtents, *added...)
@@ -572,7 +577,7 @@ func splitLeafNode(node *extentLeafNode, added *extents, fs *FileSystem) ([]*ext
 	if node.diskBlock == 0 {
 		newBlocks = 2
 	}
-	blockAlloc, err := fs.allocateExtents(uint64(fs.superblock.blockSize)*uint64(newBlocks), nil)
+	blockAlloc, err := w.fs.allocateExtents(uint64(w.fs.superblock.blockSize)*uint64(newBlocks), nil)
 	if err != nil {
 		return nil, 0, fmt.Errorf("could not allocate blocks for split leaf nodes: %w", err)
 	}
@@ -589,10 +594,10 @@ func splitLeafNode(node *extentLeafNode, added *extents, fs *FileSystem) ([]*ext
 	}
 	metaBlocks := uint64(newBlocks)
 
-	if err := writeNodeToBlock(firstLeaf, fs, firstLeaf.diskBlock); err != nil {
+	if err := w.writeNodeToBlock(firstLeaf, firstLeaf.diskBlock); err != nil {
 		return nil, 0, err
 	}
-	if err := writeNodeToBlock(secondLeaf, fs, secondLeaf.diskBlock); err != nil {
+	if err := w.writeNodeToBlock(secondLeaf, secondLeaf.diskBlock); err != nil {
 		return nil, 0, err
 	}
 
@@ -601,7 +606,7 @@ func splitLeafNode(node *extentLeafNode, added *extents, fs *FileSystem) ([]*ext
 
 // promoteLeafToChild takes a root leaf node and its new extents, combines them into a single
 // non-root leaf node that will live on disk. This is used when all extents fit in one non-root leaf.
-func promoteLeafToChild(node *extentLeafNode, added *extents, fs *FileSystem) (*extentLeafNode, uint64, error) {
+func (w extentWriter) promoteLeafToChild(node *extentLeafNode, added *extents) (*extentLeafNode, uint64, error) {
 	// Combine existing and new extents
 	allExtents := node.extents
 	allExtents = append(allExtents, *added...)
@@ -625,7 +630,7 @@ func promoteLeafToChild(node *extentLeafNode, added *extents, fs *FileSystem) (*
 	}
 
 	// Allocate a block for the new leaf node
-	blockAlloc, err := fs.allocateExtents(uint64(fs.superblock.blockSize), nil)
+	blockAlloc, err := w.fs.allocateExtents(uint64(w.fs.superblock.blockSize), nil)
 	if err != nil {
 		return nil, 0, fmt.Errorf("could not allocate block for leaf node: %w", err)
 	}
@@ -636,7 +641,7 @@ func promoteLeafToChild(node *extentLeafNode, added *extents, fs *FileSystem) (*
 	newLeaf.diskBlock = allocatedExtents[0].startingBlock
 
 	// Write the leaf node to its allocated block
-	if err := writeNodeToBlock(newLeaf, fs, newLeaf.diskBlock); err != nil {
+	if err := w.writeNodeToBlock(newLeaf, newLeaf.diskBlock); err != nil {
 		return nil, 0, err
 	}
 
@@ -686,14 +691,18 @@ func getDiskBlockFromNode(node extentBlockFinder) uint64 {
 }
 
 // writeNodeToBlock writes an extent node to a specific disk block
-func writeNodeToBlock(node extentBlockFinder, fs *FileSystem, blockNumber uint64) error {
-	writableFile, err := fs.backend.Writable()
+func (w extentWriter) writeNodeToBlock(node extentBlockFinder, blockNumber uint64) error {
+	writableFile, err := w.fs.backend.Writable()
 	if err != nil {
 		return err
 	}
 
 	data := node.toBytes()
-	_, err = writableFile.WriteAt(data, int64(blockNumber)*int64(fs.superblock.blockSize))
+	if w.checksum != nil {
+		// The extent tail follows all eh_max slots, including unused ones.
+		data = binary.LittleEndian.AppendUint32(data, w.checksum(data))
+	}
+	_, err = writableFile.WriteAt(data, int64(blockNumber)*int64(w.fs.superblock.blockSize))
 	return err
 }
 
@@ -715,19 +724,19 @@ func childPtrMatchesNode(childPtr *extentChildPtr, node extentBlockFinder) bool 
 	}
 }
 
-func extendInternalNode(node *extentInternalNode, added *extents, fs *FileSystem, parent *extentInternalNode) (extentBlockFinder, uint64, error) {
+func (w extentWriter) extendInternalNode(node *extentInternalNode, added *extents, parent *extentInternalNode) (extentBlockFinder, uint64, error) {
 	// Find the appropriate child node to extend
 	childIndex := findChildNode(node, added)
 	childPtr := node.children[childIndex]
 
 	// Load the actual child node from the disk
-	childNode, err := loadChildNode(childPtr, fs)
+	childNode, err := loadChildNode(childPtr, w.fs)
 	if err != nil {
 		return nil, 0, err
 	}
 
 	// Recursively extend the child node
-	updatedChild, metaBlocks, err := extendExtentTree(childNode, added, fs, node)
+	updatedChild, metaBlocks, err := w.extendExtentTree(childNode, added, node)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -742,7 +751,7 @@ func extendInternalNode(node *extentInternalNode, added *extents, fs *FileSystem
 		if parent == nil && int(node.depth) >= extentTreeMaxDepth {
 			return nil, 0, fmt.Errorf("extent tree exceeds maximum depth %d", extentTreeMaxDepth)
 		}
-		splitNodes, splitMeta, err := splitInternalNodeChildren(node, fs)
+		splitNodes, splitMeta, err := w.splitInternalNodeChildren(node)
 		if err != nil {
 			return nil, 0, err
 		}
@@ -762,7 +771,7 @@ func extendInternalNode(node *extentInternalNode, added *extents, fs *FileSystem
 		return parent, metaBlocks, nil
 	}
 
-	if err := writeNodeToDisk(node, fs, parent); err != nil {
+	if err := w.writeNodeToDisk(node, parent); err != nil {
 		return nil, 0, err
 	}
 	return node, metaBlocks, nil
@@ -776,7 +785,7 @@ func nonRootInternalMaxEntries(blockSize uint32) uint16 {
 
 // splitInternalNodeChildren splits an over-capacity internal node into two
 // on-disk internal nodes, reusing the old block for a non-root node.
-func splitInternalNodeChildren(node *extentInternalNode, fs *FileSystem) ([]*extentInternalNode, uint64, error) {
+func (w extentWriter) splitInternalNodeChildren(node *extentInternalNode) ([]*extentInternalNode, uint64, error) {
 	allChildren := node.children
 	mid := len(allChildren) / 2
 	maxEntries := nonRootInternalMaxEntries(node.blockSize)
@@ -805,7 +814,7 @@ func splitInternalNodeChildren(node *extentInternalNode, fs *FileSystem) ([]*ext
 	if node.diskBlock == 0 {
 		newBlocks = 2
 	}
-	blockAlloc, err := fs.allocateExtents(uint64(fs.superblock.blockSize)*newBlocks, nil)
+	blockAlloc, err := w.fs.allocateExtents(uint64(w.fs.superblock.blockSize)*newBlocks, nil)
 	if err != nil {
 		return nil, 0, fmt.Errorf("could not allocate blocks for split internal nodes: %w", err)
 	}
@@ -821,17 +830,17 @@ func splitInternalNodeChildren(node *extentInternalNode, fs *FileSystem) ([]*ext
 		secondInternal.diskBlock = allocatedExtents[0].startingBlock + 1
 	}
 
-	if err := writeNodeToBlock(firstInternal, fs, firstInternal.diskBlock); err != nil {
+	if err := w.writeNodeToBlock(firstInternal, firstInternal.diskBlock); err != nil {
 		return nil, 0, err
 	}
-	if err := writeNodeToBlock(secondInternal, fs, secondInternal.diskBlock); err != nil {
+	if err := w.writeNodeToBlock(secondInternal, secondInternal.diskBlock); err != nil {
 		return nil, 0, err
 	}
 
 	return []*extentInternalNode{firstInternal, secondInternal}, newBlocks, nil
 }
 
-func writeNodeToDisk(node extentBlockFinder, fs *FileSystem, parent *extentInternalNode) error {
+func (w extentWriter) writeNodeToDisk(node extentBlockFinder, parent *extentInternalNode) error {
 	// Root nodes live in the inode; only write when there's a parent block.
 	if parent == nil {
 		return nil
@@ -842,14 +851,7 @@ func writeNodeToDisk(node extentBlockFinder, fs *FileSystem, parent *extentInter
 		return fmt.Errorf("block number not found for node")
 	}
 
-	writableFile, err := fs.backend.Writable()
-	if err != nil {
-		return err
-	}
-
-	data := node.toBytes()
-	_, err = writableFile.WriteAt(data, int64(blockNumber)*int64(fs.superblock.blockSize))
-	return err
+	return w.writeNodeToBlock(node, blockNumber)
 }
 
 // Helper function to get a new block number when there is no parent

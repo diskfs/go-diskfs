@@ -163,7 +163,12 @@ func (fl *File) Write(b []byte) (int, error) {
 		if err != nil {
 			return 0, fmt.Errorf("could not allocate disk space for file %w", err)
 		}
-		extentTreeParsed, metaBlocks, err := extendExtentTree(fl.inode.extents, newExtents, fl.filesystem, nil)
+		writer := extentWriter{fs: fl.filesystem}
+		if sb := fl.filesystem.superblock; sb.features.metadataChecksums {
+			// Extent blocks use the same inode-specific seed as directory blocks.
+			writer.checksum = directoryChecksummer(sb.checksumSeed, fl.number, fl.nfsFileVersion)
+		}
+		extentTreeParsed, metaBlocks, err := writer.extendExtentTree(fl.inode.extents, newExtents, nil)
 		if err != nil {
 			return 0, fmt.Errorf("could not convert extents into tree: %w", err)
 		}

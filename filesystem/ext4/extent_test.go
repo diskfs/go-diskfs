@@ -780,7 +780,7 @@ func extendTreeWithBlock(t *testing.T, fs *FileSystem, tree extentBlockFinder, f
 		startingBlock: (*alloc)[0].startingBlock,
 		count:         1,
 	}}
-	updated, _, err := extendExtentTree(tree, &added, fs, nil)
+	updated, _, err := (extentWriter{fs: fs}).extendExtentTree(tree, &added, nil)
 	if err != nil {
 		t.Fatalf("extendExtentTree at fileBlock %d failed: %v", fileBlock, err)
 	}
@@ -894,6 +894,7 @@ func TestExtentInternalNodeOverflow(t *testing.T) {
 	}{{1, 1}, {4, 1}, {1, 2}, {4, 2}} {
 		t.Run(fmt.Sprintf("rootChildren%d/nonRootDepth%d", tc.rootChildren, tc.depth), func(t *testing.T) {
 			fs, _ := setupWritableExtentFS(t, 600*MB)
+			writer := extentWriter{fs: fs}
 			var want extents
 			var fileBlock uint32
 			allocateNode := func(node extentBlockFinder) uint64 {
@@ -903,7 +904,7 @@ func TestExtentInternalNodeOverflow(t *testing.T) {
 					t.Fatal(err)
 				}
 				block := (*allocated)[0].startingBlock
-				if err := writeNodeToBlock(node, fs, block); err != nil {
+				if err := writer.writeNodeToBlock(node, block); err != nil {
 					t.Fatal(err)
 				}
 				return block
@@ -962,7 +963,7 @@ func TestExtentInternalNodeOverflow(t *testing.T) {
 				fileBlock += uint32(added[0].count)
 				want = append(want, added...)
 				freeBefore := fs.superblock.freeBlocks
-				updated, meta, err := extendExtentTree(tree, &added, fs, nil)
+				updated, meta, err := writer.extendExtentTree(tree, &added, nil)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -1058,13 +1059,14 @@ func TestExtentInternalNodeFindBlocksAcrossChildren(t *testing.T) {
 		},
 	}
 
-	if err := writeNodeToBlock(&leafB, fs, blockB); err != nil {
+	writer := extentWriter{fs: fs}
+	if err := writer.writeNodeToBlock(&leafB, blockB); err != nil {
 		t.Fatalf("writeNodeToBlock(leafB): %v", err)
 	}
-	if err := writeNodeToBlock(&leafC, fs, blockC); err != nil {
+	if err := writer.writeNodeToBlock(&leafC, blockC); err != nil {
 		t.Fatalf("writeNodeToBlock(leafC): %v", err)
 	}
-	if err := writeNodeToBlock(&internalA, fs, blockA); err != nil {
+	if err := writer.writeNodeToBlock(&internalA, blockA); err != nil {
 		t.Fatalf("writeNodeToBlock(internalA): %v", err)
 	}
 
