@@ -152,19 +152,18 @@ func jolietPathTableName(dirname string) []byte {
 func (pt *pathTable) getLocation(p string) uint32 {
 	// break path down into parts and levels
 	parts := splitPath(p)
-	// level represents the level of the parent
+	// level represents the parent, as its number in the path table; records are numbered from 1
 	var level uint16 = 1
 	var location uint32
 	if len(parts) == 0 || parts[0] == "." {
 		location = pt.records[0].location
 	} else {
-		current := parts[0]
 		// loop through the path table until we find our entry
 		// we always can go forward because of the known depth ordering of path table
 		for i, entry := range pt.records {
 			// did we find a match for our current level?
-			if entry.parentIndex == level && entry.dirname == current {
-				level = uint16(i)
+			if entry.parentIndex == level && entry.dirname == parts[0] {
+				level = uint16(i + 1)
 				if len(parts) > 1 {
 					parts = parts[1:]
 				} else {

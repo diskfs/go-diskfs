@@ -2,6 +2,8 @@ package iso9660_test
 
 import (
 	"encoding/binary"
+	iofs "io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -180,5 +182,42 @@ func TestJolietSubdirectoryRecordPointsToJolietDirectory(t *testing.T) {
 		}
 		t.Errorf("the Joliet record of boot points to sector %d (ISO 9660 BOOT is at sector %d), where the names read as %q, want [05-lima-mounts.sh]",
 			boot.location, pvdLocation, names)
+	}
+}
+
+func TestJolietReadNestedDirectories(t *testing.T) {
+	files := map[string]string{
+		"boot/efi/grub.cfg":        "grub",
+		"efi/boot/bootx64.efi":     "shim",
+		"docs/a/b/c/Long Name.txt": "deep",
+		"readme.txt":               "root",
+	}
+	p := filepath.Join(t.TempDir(), "nested.iso")
+	if err := os.WriteFile(p, finalizeJolietFiles(t, files), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Open(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	fs, err := iso9660.Read(file.New(f, true), 0, 0, jolietTestSectorSize)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := map[string]string{}
+	err = iofs.WalkDir(fs, ".", func(p string, d iofs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		b, err := fs.ReadFile(p)
+		found[p] = string(b)
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !maps.Equal(found, files) {
+		t.Errorf("found files %q, want %q", found, files)
 	}
 }
