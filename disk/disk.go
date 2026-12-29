@@ -245,10 +245,13 @@ func (d *Disk) GetFilesystem(partIndex int) (filesystem.FileSystem, error) {
 		return iso9660FS, nil
 	}
 	log.Debugf("iso9660 failed: %v", err)
-	squashFS, err := squashfs.Read(d.Backend, size, start, d.LogicalBlocksize)
+	log.Debug("trying squashfs")
+	// 0, not the sector size: squashfs has its own block size, at least 4096, in the superblock
+	squashFS, err := squashfs.Read(d.Backend, size, start, 0)
 	if err == nil {
 		return squashFS, nil
 	}
+	log.Debugf("squashfs failed: %v", err)
 	log.Debug("trying erofs")
 	erofsFS, err := erofs.Read(d.Backend, size, start, 0)
 	if err == nil {

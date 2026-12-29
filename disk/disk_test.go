@@ -725,3 +725,52 @@ func TestGetFilesystem(t *testing.T) {
 		}
 	})
 }
+
+// TestGetFilesystemSquashfs opens a squashfs, whose block size is at least 4096, on a disk with 512 byte sectors
+func TestGetFilesystemSquashfs(t *testing.T) {
+	image, err := os.ReadFile("../filesystem/squashfs/testdata/lz4.sqs")
+	if err != nil {
+		t.Fatalf("error reading squashfs fixture: %v", err)
+	}
+	// partition 0 is the whole disk, partition 1 starts at sector 8
+	for partIndex, start := range []int{0, 8} {
+		t.Run(fmt.Sprintf("partition %d", partIndex), func(t *testing.T) {
+			content := append(make([]byte, start*512), image...)
+			f, err := os.Create(path.Join(t.TempDir(), "squashfs.img"))
+			if err != nil {
+				t.Fatalf("error creating temporary disk: %v", err)
+			}
+			defer f.Close()
+			if _, err := f.Write(content); err != nil {
+				t.Fatalf("error writing temporary disk: %v", err)
+			}
+
+			d := &disk.Disk{
+				Backend:           file.New(f, true),
+				LogicalBlocksize:  512,
+				PhysicalBlocksize: 512,
+				Size:              int64(len(content)),
+				Table: &mbr.Table{
+					Partitions: []*mbr.Partition{
+						{Index: 1, Start: uint32(start), Size: uint32(len(image) / 512)},
+					},
+					LogicalSectorSize: 512,
+				},
+			}
+			fs, err := d.GetFilesystem(partIndex)
+			if err != nil {
+				t.Fatalf("GetFilesystem() error = %v", err)
+			}
+			if fs.Type() != filesystem.TypeSquashfs {
+				t.Fatalf("filesystem type = %v, want %v", fs.Type(), filesystem.TypeSquashfs)
+			}
+			data, err := fs.ReadFile("compressible")
+			if err != nil {
+				t.Fatalf("ReadFile() error = %v", err)
+			}
+			if len(data) != 108894 {
+				t.Fatalf("ReadFile() length = %d, want %d", len(data), 108894)
+			}
+		})
+	}
+}
