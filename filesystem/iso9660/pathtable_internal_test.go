@@ -98,6 +98,9 @@ func TestPathTableGetLocation(t *testing.T) {
 	}{
 		{"/", 0x12, nil},
 		{"/FOO", 0x21, nil},
+		{"/DEEP/A", 0x16, nil},
+		{"/DEEP/A/B/C", 0x18, nil},
+		{"/FOO/A", 0x00, nil},
 		{"/nothereatall", 0x00, nil},
 	}
 
@@ -105,6 +108,22 @@ func TestPathTableGetLocation(t *testing.T) {
 		location := table.getLocation(tt.path)
 		if location != tt.location {
 			t.Errorf("Mismatched location, actual: %d vs expected: %d", location, tt.location)
+		}
+	}
+}
+
+func TestPathTableGetLocationSameNames(t *testing.T) {
+	// BOOT/EFI and EFI/BOOT are different directories
+	table := &pathTable{records: []*pathTableEntry{
+		{location: 0x12, parentIndex: 1, dirname: "\x00"},
+		{location: 0x13, parentIndex: 1, dirname: "BOOT"},
+		{location: 0x14, parentIndex: 1, dirname: "EFI"},
+		{location: 0x15, parentIndex: 2, dirname: "EFI"},
+		{location: 0x16, parentIndex: 3, dirname: "BOOT"},
+	}}
+	for p, expected := range map[string]uint32{"BOOT": 0x13, "EFI": 0x14, "BOOT/EFI": 0x15, "EFI/BOOT": 0x16} {
+		if location := table.getLocation(p); location != expected {
+			t.Errorf("%s: mismatched location, actual: %#x vs expected: %#x", p, location, expected)
 		}
 	}
 }
