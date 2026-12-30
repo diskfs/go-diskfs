@@ -178,7 +178,8 @@ func (d *Disk) CreateFilesystem(spec FilesystemSpec) (filesystem.FileSystem, err
 	case filesystem.TypeExt4:
 		return ext4.Create(d.Backend, size, start, d.LogicalBlocksize, &ext4.Params{VolumeName: spec.VolumeLabel})
 	case filesystem.TypeSquashfs:
-		return squashfs.Create(d.Backend, size, start, d.LogicalBlocksize)
+		// the block size of squashfs is at least 4096, also on a disk with smaller sectors
+		return squashfs.Create(d.Backend, size, start, max(d.LogicalBlocksize, 4096))
 	case filesystem.TypeErofs:
 		return nil, filesystem.ErrNotImplemented
 	default:

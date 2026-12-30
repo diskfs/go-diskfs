@@ -2,6 +2,7 @@ package squashfs_test
 
 import (
 	"bytes"
+	"encoding/binary"
 	"io"
 	"os"
 	"path/filepath"
@@ -30,9 +31,10 @@ import (
 // tests never caught this because they always pass start == 0.
 func TestSquashfsInPartition(t *testing.T) {
 	const (
-		sectorSize  = 4096 // squashfs requires a blocksize >= 4096
+		sectorSize  = 512 // smaller than the squashfs blocksize, which is at least 4096
+		blocksize   = 4096
 		diskSize    = 32 * 1024 * 1024
-		partStart   = 256 // sectors => 1 MiB into the disk
+		partStart   = 2048 // sectors => 1 MiB into the disk
 		partSize    = 8 * 1024 * 1024
 		filename    = "marker.txt"
 		fileContent = "squashfs partition-offset round-trip\n"
@@ -106,6 +108,9 @@ func TestSquashfsInPartition(t *testing.T) {
 	partOffset := int64(partStart) * sectorSize
 	if !bytes.HasPrefix(raw[partOffset:partOffset+4], []byte("hsqs")) {
 		t.Fatalf("squashfs superblock did not land at partition offset %d", partOffset)
+	}
+	if got := binary.LittleEndian.Uint32(raw[partOffset+12:]); got != blocksize {
+		t.Fatalf("squashfs blocksize = %d, want %d", got, blocksize)
 	}
 
 	// Reopen and read the filesystem back through the partition, which
