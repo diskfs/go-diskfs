@@ -34,7 +34,7 @@ func TestReadTooSmall(t *testing.T) {
 	}
 }
 
-// TestReadInvalidSectorSize verifies that Read rejects non-512 sector sizes.
+// TestReadInvalidSectorSize verifies that Read rejects invalid sector sizes.
 func TestReadInvalidSectorSize(t *testing.T) {
 	f, err := os.Open(imgFile)
 	if err != nil {

@@ -30,8 +30,9 @@ type BlockSize uint8
 // BlockGroupSize indicates how many blocks are in a group, standardly 8*block_size_in_bytes
 
 const (
-	// SectorSize512 is a sector size of 512 bytes, used as the logical size for all ext4 filesystems
+	// SectorSize512 is a sector size of 512 bytes, the default for ext4 filesystems
 	SectorSize512                SectorSize = 512
+	SectorSize4096               SectorSize = 4096
 	minBlocksPerGroup            uint32     = 256
 	BootSectorSize               SectorSize = 2 * SectorSize512
 	SuperblockSize               SectorSize = 2 * SectorSize512
@@ -259,8 +260,9 @@ func (fs *FileSystem) Equal(a *FileSystem) bool {
 // which allow you to work directly with partitions, rather than having to calculate (and hopefully not make any errors)
 // where a partition starts and ends.
 //
-// If the provided blocksize is 0, it will use the default of 512 bytes. If it is any number other than 0
-// or 512, it will return an error.
+// If the provided sectorsize is 0, it will use the default of 512 bytes. If it is any number other than 0,
+// 512 or 4096, it will return an error. With 4096, the ext4 blocks are at least 4096 bytes too, because
+// Linux does not mount an ext4 filesystem with blocks smaller than the sectors of the disk.
 //
 //nolint:gocyclo // yes, this has high cyclomatic complexity, but we can accept it
 func Create(b backend.Storage, size, start, sectorsize int64, p *Params) (*FileSystem, error) {
@@ -282,12 +284,12 @@ func Create(b backend.Storage, size, start, sectorsize int64, p *Params) (*FileS
 
 	mflags := defaultMiscFlags
 
-	// sectorsize must be <=0 or exactly SectorSize512 or error
-	// because of this, we know we can scale it down to a uint32, since it only can be 512 bytes
-	if sectorsize != int64(SectorSize512) && sectorsize > 0 {
-		return nil, fmt.Errorf("sectorsize for ext4 must be either 512 bytes or 0, not %d", sectorsize)
+	// sectorsize must be <=0 or exactly SectorSize512 or SectorSize4096 or error
+	// because of this, we know we can scale it down to a uint32, since it only can be 512 or 4096 bytes
+	if err := validateSectorSize(sectorsize); err != nil {
+		return nil, err
 	}
-	if sectorsize == 0 {
+	if sectorsize <= 0 {
 		sectorsize = int64(SectorSize512)
 	}
 	var sectorsize32 = uint32(sectorsize)
@@ -313,12 +315,15 @@ func Create(b backend.Storage, size, start, sectorsize int64, p *Params) (*FileS
 	// if they did, we will stick with it, as long as it is valid.
 	// if they did not, then we are free to calculate it
 	var userProvidedBlocksize bool
+	// a block is between 1 KiB and 64 KiB
+	minSectorsPerBlock := uint8(max(1, 2*int64(SectorSize512)/sectorsize))
+	maxSectorsPerBlock := uint8(128 * int64(SectorSize512) / sectorsize)
 	switch {
 	case sectorsPerBlock == 0:
 		sectorsPerBlock = 2
 		userProvidedBlocksize = false
-	case sectorsPerBlock > 128 || sectorsPerBlock < 2:
-		return nil, fmt.Errorf("invalid sectors per block %d, must be between %d and %d sectors", sectorsPerBlock, 2, 128)
+	case sectorsPerBlock > maxSectorsPerBlock || sectorsPerBlock < minSectorsPerBlock:
+		return nil, fmt.Errorf("invalid sectors per block %d, must be between %d and %d sectors", sectorsPerBlock, minSectorsPerBlock, maxSectorsPerBlock)
 	default:
 		userProvidedBlocksize = true
 	}
@@ -329,7 +334,7 @@ func Create(b backend.Storage, size, start, sectorsize int64, p *Params) (*FileS
 
 	// recalculate if it was not user provided
 	if !userProvidedBlocksize {
-		sectorsPerBlockR, blocksizeR, numblocksR := recalculateBlocksize(size)
+		sectorsPerBlockR, blocksizeR, numblocksR := recalculateBlocksize(size, sectorsize)
 		_, blocksize, numblocks = uint8(sectorsPerBlockR), blocksizeR, numblocksR
 		// resize_inode / reserved-GDT growth isn't yet supported for
 		// non-1 KiB block sizes (see TODO further down). When *we*
@@ -822,12 +827,12 @@ func Create(b backend.Storage, size, start, sectorsize int64, p *Params) (*FileS
 // which allow you to work directly with partitions, rather than having to calculate (and hopefully not make any errors)
 // where a partition starts and ends.
 //
-// If the provided blocksize is 0, it will use the default of 512 bytes. If it is any number other than 0
-// or 512, it will return an error.
+// If the provided sectorsize is 0, it will use the default of 512 bytes. If it is any number other than 0,
+// 512 or 4096, it will return an error.
 func Read(b backend.Storage, size, start, sectorsize int64) (*FileSystem, error) {
-	// blocksize must be <=0 or exactly SectorSize512 or error
-	if sectorsize != int64(SectorSize512) && sectorsize > 0 {
-		return nil, fmt.Errorf("sectorsize for ext4 must be either 512 bytes or 0, not %d", sectorsize)
+	// sectorsize must be <=0 or exactly SectorSize512 or SectorSize4096 or error
+	if err := validateSectorSize(sectorsize); err != nil {
+		return nil, err
 	}
 	// we do not check for ext4 max size because it is theoreticallt 1YB, which is bigger than an int64! Even 1ZB is!
 	if size < Ext4MinSize {
@@ -1894,15 +1899,26 @@ func (fs *FileSystem) readBlock(blockNumber uint64) ([]byte, error) {
 // journal allocator (capped at 128 MiB) need >65535 1-KiB blocks at a
 // few GiB — past both the per-extent cap and the inode's 4-extent root
 // limit. 4 KiB blocks keep a typical journal in a single extent.
-func recalculateBlocksize(size int64) (sectorsPerBlock int, blocksize uint32, numBlocksAdjusted int64) {
+//
+// A block is never smaller than a sector of the disk, so with 4096 byte
+// sectors it is 4 KiB for all sizes.
+func recalculateBlocksize(size, sectorsize int64) (sectorsPerBlock int, blocksize uint32, numBlocksAdjusted int64) {
 	const smallFilesystemThreshold = 512 * 1024 * 1024 // 512 MiB
-	if size < smallFilesystemThreshold {
+	if size < smallFilesystemThreshold && sectorsize < int64(SectorSize4096) {
 		sectorsPerBlock = 2 // 1 KiB blocks
 	} else {
 		sectorsPerBlock = 8 // 4 KiB blocks
 	}
 	blocksize = uint32(sectorsPerBlock) * uint32(SectorSize512)
 	return sectorsPerBlock, blocksize, size / int64(blocksize)
+}
+
+// validateSectorSize checks that the sector size of the disk is one that ext4 can be used with
+func validateSectorSize(sectorsize int64) error {
+	if sectorsize > 0 && sectorsize != int64(SectorSize512) && sectorsize != int64(SectorSize4096) {
+		return fmt.Errorf("sectorsize for ext4 must be either 512 bytes, 4096 bytes or 0, not %d", sectorsize)
+	}
+	return nil
 }
 
 // mkSubdir make a subdirectory of a given name inside the parent
