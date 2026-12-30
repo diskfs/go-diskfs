@@ -178,7 +178,8 @@ func (d *Disk) CreateFilesystem(spec FilesystemSpec) (filesystem.FileSystem, err
 	case filesystem.TypeExt4:
 		return ext4.Create(d.Backend, size, start, d.LogicalBlocksize, &ext4.Params{VolumeName: spec.VolumeLabel})
 	case filesystem.TypeSquashfs:
-		return squashfs.Create(d.Backend, size, start, d.LogicalBlocksize)
+		// the block size of squashfs is at least 4096, also on a disk with smaller sectors
+		return squashfs.Create(d.Backend, size, start, max(d.LogicalBlocksize, 4096))
 	case filesystem.TypeErofs:
 		return nil, filesystem.ErrNotImplemented
 	default:
@@ -245,10 +246,13 @@ func (d *Disk) GetFilesystem(partIndex int) (filesystem.FileSystem, error) {
 		return iso9660FS, nil
 	}
 	log.Debugf("iso9660 failed: %v", err)
-	squashFS, err := squashfs.Read(d.Backend, size, start, d.LogicalBlocksize)
+	log.Debug("trying squashfs")
+	// 0, not the sector size: squashfs has its own block size, at least 4096, in the superblock
+	squashFS, err := squashfs.Read(d.Backend, size, start, 0)
 	if err == nil {
 		return squashFS, nil
 	}
+	log.Debugf("squashfs failed: %v", err)
 	log.Debug("trying erofs")
 	erofsFS, err := erofs.Read(d.Backend, size, start, 0)
 	if err == nil {
