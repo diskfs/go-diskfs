@@ -775,6 +775,57 @@ func TestGetFilesystemSquashfs(t *testing.T) {
 	}
 }
 
+// TestGetFilesystemISO9660 opens an iso9660, whose blocks are 2048 bytes, on disks with other sector sizes
+func TestGetFilesystemISO9660(t *testing.T) {
+	image, err := os.ReadFile("../filesystem/iso9660/testdata/9660.iso")
+	if err != nil {
+		t.Fatalf("error reading iso9660 fixture: %v", err)
+	}
+	for _, sectorSize := range []int{512, 4096} {
+		// partition 0 is the whole disk, partition 1 starts at byte 4096
+		for partIndex, start := range []int{0, 4096} {
+			t.Run(fmt.Sprintf("sector size %d partition %d", sectorSize, partIndex), func(t *testing.T) {
+				content := append(make([]byte, start), image...)
+				f, err := os.Create(path.Join(t.TempDir(), "iso9660.img"))
+				if err != nil {
+					t.Fatalf("error creating temporary disk: %v", err)
+				}
+				defer f.Close()
+				if _, err := f.Write(content); err != nil {
+					t.Fatalf("error writing temporary disk: %v", err)
+				}
+
+				d := &disk.Disk{
+					Backend:           file.New(f, true),
+					LogicalBlocksize:  int64(sectorSize),
+					PhysicalBlocksize: int64(sectorSize),
+					Size:              int64(len(content)),
+					Table: &mbr.Table{
+						Partitions: []*mbr.Partition{
+							{Index: 1, Start: uint32(start / 512), Size: uint32(len(image) / 512)},
+						},
+						LogicalSectorSize: 512,
+					},
+				}
+				fs, err := d.GetFilesystem(partIndex)
+				if err != nil {
+					t.Fatalf("GetFilesystem() error = %v", err)
+				}
+				if fs.Type() != filesystem.TypeISO9660 {
+					t.Fatalf("filesystem type = %v, want %v", fs.Type(), filesystem.TypeISO9660)
+				}
+				data, err := fs.ReadFile("README.MD")
+				if err != nil {
+					t.Fatalf("ReadFile() error = %v", err)
+				}
+				if want := "README\n"; string(data) != want {
+					t.Fatalf("ReadFile() = %q, want %q", data, want)
+				}
+			})
+		}
+	}
+}
+
 func TestExt4SectorSize4096(t *testing.T) {
 	const (
 		sectorSize = 4096

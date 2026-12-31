@@ -945,6 +945,11 @@ func (fsm *FileSystem) Finalize(options FinalizeOptions) error {
 		location += jolietPTBlocks
 	}
 
+	// in a partition, do not write over whatever comes after it
+	if needed := int64(location) * int64(blocksize); fsm.start != 0 && fsm.size != 0 && needed > fsm.size {
+		return fmt.Errorf("filesystem needs %d bytes, but the partition has only %d", needed, fsm.size)
+	}
+
 	// now we can write each one out - dirs first then files
 	for _, e := range dirs {
 		writeAt := int64(e.location) * int64(blocksize)
