@@ -429,6 +429,63 @@ func TestRockRidgeGoReadXorrisoOutput(t *testing.T) {
 	})
 }
 
+// TestRockRidgeGoReadXorrisoHardlinks reads an ISO that announces RRIP 1.10, but has the file serial
+// numbers of RRIP 1.12. mkisofs and VirtualBox write this too, xorriso only with -hardlinks on.
+func TestRockRidgeGoReadXorrisoHardlinks(t *testing.T) {
+	if intImage == "" {
+		t.Skip("skipping xorriso integration test (TEST_IMAGE not set)")
+	}
+	workspace, outputDir := t.TempDir(), t.TempDir()
+	content := []byte("hard linked\n")
+	if err := os.WriteFile(filepath.Join(workspace, "first.txt"), content, 0o600); err != nil {
+		t.Fatalf("Failed to write first.txt: %v", err)
+	}
+	if err := os.Link(filepath.Join(workspace, "first.txt"), filepath.Join(workspace, "second.txt")); err != nil {
+		t.Fatalf("Failed to link second.txt: %v", err)
+	}
+
+	output := new(bytes.Buffer)
+	mounts := map[string]string{workspace: "/workspace", outputDir: "/output"}
+	err := testhelper.DockerRun(nil, output, false, true, mounts, intImage,
+		"xorriso", "-hardlinks", "on", "-outdev", "/output/hardlinks.iso", "-map", "/workspace", "/")
+	if err != nil {
+		t.Fatalf("xorriso ISO creation failed: %v\nOutput: %s", err, output.String())
+	}
+
+	f, err := os.Open(filepath.Join(outputDir, "hardlinks.iso"))
+	if err != nil {
+		t.Fatalf("Failed to open xorriso ISO: %v", err)
+	}
+	defer f.Close()
+	fs, err := iso9660.Read(file.New(f, true), 0, 0, 2048)
+	if err != nil {
+		t.Fatalf("Failed to read xorriso ISO: %v", err)
+	}
+
+	var inodes [2]uint32
+	for i, name := range []string{"first.txt", "second.txt"} {
+		got, err := fs.ReadFile(name)
+		if err != nil {
+			t.Fatalf("Failed to read %s: %v", name, err)
+		}
+		if !bytes.Equal(got, content) {
+			t.Errorf("%s: got %q, want %q", name, got, content)
+		}
+		info, err := fs.Stat(name)
+		if err != nil {
+			t.Fatalf("Failed to stat %s: %v", name, err)
+		}
+		stat, ok := info.Sys().(*iso9660.StatT)
+		if !ok {
+			t.Fatalf("%s: Sys() is %T, want *iso9660.StatT", name, info.Sys())
+		}
+		inodes[i] = stat.Inode
+	}
+	if inodes[0] == 0 || inodes[0] != inodes[1] {
+		t.Errorf("expected the same inode for both names, got %d and %d", inodes[0], inodes[1])
+	}
+}
+
 // TestRockRidgeSUSPEntryComparison creates identical content with both go-diskfs and xorriso,
 // then compares the raw SUSP (System Use) entry bytes from directory records.
 // This is the byte-level comparison: individual PX, NM, TF entries should be identical

@@ -268,6 +268,36 @@ func TestRockRidgePosixAttributesRRIP110(t *testing.T) {
 	}
 }
 
+// mkisofs and VirtualBox announce RRIP 1.10, but write the PX entry of RRIP 1.12 with the serial number
+func TestRockRidgePosixAttributesLength(t *testing.T) {
+	for _, id := range []string{rockRidge110, rockRidge112} {
+		rr := getRockRidgeExtension(id)
+		for _, length := range []int{36, 44} {
+			original := rockRidgePosixAttributes{
+				mode:      0o644,
+				linkCount: 2,
+				uid:       500,
+				gid:       501,
+				length:    length,
+			}
+			if length == 44 {
+				original.serial = 0x12345678
+			}
+			parsed, err := rr.parsePosixAttributes(original.Bytes())
+			if err != nil {
+				t.Errorf("%s: unexpected error parsing PX of %d bytes: %v", id, length, err)
+				continue
+			}
+			if !original.Equal(parsed) {
+				t.Errorf("%s: PX of %d bytes mismatch: got %+v, want %+v", id, length, parsed, original)
+			}
+		}
+		if _, err := rr.parsePosixAttributes(make([]byte, 40)); err == nil {
+			t.Errorf("%s: expected an error for a PX of 40 bytes", id)
+		}
+	}
+}
+
 func TestRockRidgeNameRoundTrip(t *testing.T) {
 	rr := getRockRidgeExtension(rockRidge112)
 	tests := []struct {
