@@ -532,7 +532,7 @@ func (fs *FileSystem) Chtimes(p string, ctime, atime, mtime time.Time) error {
 	p = slashPath(p)
 	dir := path.Dir(p)
 	filename := path.Base(p)
-	if dir == filename {
+	if isRoot(dir, filename) {
 		return fmt.Errorf("cannot open directory %s as file", p)
 	}
 	parentDir, entries, err := fs.readDirWithMkdir(dir, false)
@@ -560,7 +560,7 @@ func (fs *FileSystem) GetArchiveBit(p string) (bool, error) {
 	p = slashPath(p)
 	dir := path.Dir(p)
 	filename := path.Base(p)
-	if dir == filename {
+	if isRoot(dir, filename) {
 		return false, fmt.Errorf("cannot get archive bit on root directory %s", p)
 	}
 	_, entries, err := fs.readDirWithMkdir(dir, false)
@@ -581,7 +581,7 @@ func (fs *FileSystem) SetArchiveBit(p string, set bool) error {
 	p = slashPath(p)
 	dir := path.Dir(p)
 	filename := path.Base(p)
-	if dir == filename {
+	if isRoot(dir, filename) {
 		return fmt.Errorf("cannot set archive bit on root directory %s", p)
 	}
 	parentDir, entries, err := fs.readDirWithMkdir(dir, false)
@@ -639,7 +639,7 @@ func (fs *FileSystem) OpenFile(p string, flag int) (filesystem.File, error) {
 		return nil, fmt.Errorf("could not read directory entries for %s: %w", dir, err)
 	}
 	var targetEntry *directoryEntry
-	if filename == dir {
+	if isRoot(dir, filename) {
 		targetEntry = &parentDir.directoryEntry
 	} else {
 		for _, e := range entries {
@@ -699,7 +699,7 @@ func (fs *FileSystem) Remove(pathname string) error {
 	pathname = slashPath(pathname)
 	dir := path.Dir(pathname)
 	filename := path.Base(pathname)
-	if dir == filename {
+	if isRoot(dir, filename) {
 		return fmt.Errorf("cannot remove directory %s as file", pathname)
 	}
 	parentDir, entries, err := fs.readDirWithMkdir(dir, false)
@@ -754,7 +754,7 @@ func (fs *FileSystem) Rename(oldpath, newpath string) error {
 	if dir != newDir {
 		return errors.New("can only rename files within the same directory")
 	}
-	if dir == filename {
+	if isRoot(dir, filename) {
 		return fmt.Errorf("cannot rename directory %s as file", oldpath)
 	}
 	parentDir, entries, err := fs.readDirWithMkdir(dir, false)
@@ -789,7 +789,7 @@ func (fs *FileSystem) Stat(name string) (iofs.FileInfo, error) {
 	if err != nil {
 		return nil, fmt.Errorf("could not read directory %s: %v", dir, err)
 	}
-	if dir == basename && (basename == "/" || basename == ".") {
+	if isRoot(dir, basename) {
 		rootDir, _, err := fs.readDirWithMkdir("/", false)
 		if err != nil {
 			return nil, fmt.Errorf("could not read root directory: %v", err)
