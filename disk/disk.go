@@ -174,7 +174,8 @@ func (d *Disk) CreateFilesystem(spec FilesystemSpec) (filesystem.FileSystem, err
 	case filesystem.TypeFat32:
 		return fat32.Create(d.Backend, size, start, d.LogicalBlocksize, spec.VolumeLabel, spec.Reproducible)
 	case filesystem.TypeISO9660:
-		return iso9660.Create(d.Backend, size, start, d.LogicalBlocksize, spec.WorkDir)
+		// 0, not the sector size: iso9660 has blocks of 2048 on every disk
+		return iso9660.Create(d.Backend, size, start, 0, spec.WorkDir)
 	case filesystem.TypeExt4:
 		return ext4.Create(d.Backend, size, start, d.LogicalBlocksize, &ext4.Params{VolumeName: spec.VolumeLabel})
 	case filesystem.TypeSquashfs:
@@ -236,12 +237,9 @@ func (d *Disk) GetFilesystem(partIndex int) (filesystem.FileSystem, error) {
 		return fat12FS, nil
 	}
 	log.Debugf("fat12 failed: %v", err)
-	pbs := d.PhysicalBlocksize
-	if d.DefaultBlocks {
-		pbs = 0
-	}
-	log.Debugf("trying iso9660 with physical block size %d", pbs)
-	iso9660FS, err := iso9660.Read(d.Backend, size, start, pbs)
+	log.Debug("trying iso9660")
+	// 0, not the sector size: iso9660 has blocks of 2048 on every disk
+	iso9660FS, err := iso9660.Read(d.Backend, size, start, 0)
 	if err == nil {
 		return iso9660FS, nil
 	}

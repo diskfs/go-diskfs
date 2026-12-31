@@ -107,6 +107,12 @@ func Create(b backend.Storage, size, start, blocksize int64, workspace string) (
 	// sometimes, at least on macos, extra separators in path can cause panic
 	workdir = filepath.Clean(workdir)
 
+	// All locations in an ISO9660 filesystem are relative to its own start,
+	// so in a partition everything has to be written from the start of the partition.
+	if start != 0 {
+		b = backend.Sub(b, start, size)
+	}
+
 	// create root directory
 	// there is nothing in there
 	return &FileSystem{
@@ -153,10 +159,16 @@ func Read(b backend.Storage, size, start, blocksize int64) (*FileSystem, error) 
 		return nil, fmt.Errorf("requested size is too small to allow for system area (%d), one volume descriptor (%d), one volume descriptor set terminator (%d), and one block (%d)", systemAreaSize, volumeDescriptorSize, volumeDescriptorSize, blocksize)
 	}
 
+	// All locations in an ISO9660 filesystem are relative to its own start,
+	// so in a partition everything has to be read from the start of the partition.
+	if start != 0 {
+		b = backend.Sub(b, start, size)
+	}
+
 	// load the information from the disk
 	// read system area
 	systemArea := make([]byte, systemAreaSize)
-	n, err := b.ReadAt(systemArea, start)
+	n, err := b.ReadAt(systemArea, 0)
 	if err != nil {
 		return nil, fmt.Errorf("could not read bytes from file: %v", err)
 	}
@@ -176,7 +188,7 @@ func Read(b backend.Storage, size, start, blocksize int64) (*FileSystem, error) 
 	for i := 0; !terminated; i++ {
 		vdBytes := make([]byte, volumeDescriptorSize)
 		// read vdBytes
-		read, err = b.ReadAt(vdBytes, start+systemAreaSize+int64(i)*volumeDescriptorSize)
+		read, err = b.ReadAt(vdBytes, systemAreaSize+int64(i)*volumeDescriptorSize)
 		if err != nil {
 			return nil, fmt.Errorf("unable to read bytes for volume descriptor %d: %v", i, err)
 		}
