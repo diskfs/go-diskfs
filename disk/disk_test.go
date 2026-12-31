@@ -774,3 +774,62 @@ func TestGetFilesystemSquashfs(t *testing.T) {
 		})
 	}
 }
+
+func TestExt4SectorSize4096(t *testing.T) {
+	const (
+		sectorSize = 4096
+		size       = 64 * 1024 * 1024
+		content    = "ext4 on a disk with 4096 byte sectors\n"
+	)
+	f, err := os.Create(path.Join(t.TempDir(), "ext4.img"))
+	if err != nil {
+		t.Fatalf("error creating temporary disk: %v", err)
+	}
+	defer f.Close()
+	if err := f.Truncate(size); err != nil {
+		t.Fatalf("error resizing temporary disk: %v", err)
+	}
+
+	d := &disk.Disk{
+		Backend:           file.New(f, false),
+		LogicalBlocksize:  sectorSize,
+		PhysicalBlocksize: sectorSize,
+		Size:              size,
+	}
+	table := &gpt.Table{
+		LogicalSectorSize:  sectorSize,
+		PhysicalSectorSize: sectorSize,
+		Partitions: []*gpt.Partition{
+			{Index: 1, Start: 256, Size: 32 * 1024 * 1024, Type: gpt.LinuxFilesystem},
+		},
+	}
+	if err := d.Partition(table); err != nil {
+		t.Fatalf("error partitioning disk: %v", err)
+	}
+	fs, err := d.CreateFilesystem(disk.FilesystemSpec{Partition: 1, FSType: filesystem.TypeExt4})
+	if err != nil {
+		t.Fatalf("CreateFilesystem() error = %v", err)
+	}
+	w, err := fs.OpenFile("hello.txt", os.O_CREATE|os.O_RDWR)
+	if err != nil {
+		t.Fatalf("OpenFile() error = %v", err)
+	}
+	if _, err := w.Write([]byte(content)); err != nil {
+		t.Fatalf("Write() error = %v", err)
+	}
+
+	fs, err = d.GetFilesystem(1)
+	if err != nil {
+		t.Fatalf("GetFilesystem() error = %v", err)
+	}
+	if fs.Type() != filesystem.TypeExt4 {
+		t.Fatalf("filesystem type = %v, want %v", fs.Type(), filesystem.TypeExt4)
+	}
+	data, err := fs.ReadFile("hello.txt")
+	if err != nil {
+		t.Fatalf("ReadFile() error = %v", err)
+	}
+	if string(data) != content {
+		t.Fatalf("ReadFile() = %q, want %q", data, content)
+	}
+}

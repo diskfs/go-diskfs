@@ -280,6 +280,49 @@ func TestCreateZeroSectorSize(t *testing.T) {
 	}
 }
 
+// TestCreateSectorSize4096 verifies that on a disk with 4096 byte sectors the blocks
+// are at least as large as a sector, whatever the size of the filesystem.
+func TestCreateSectorSize4096(t *testing.T) {
+	tests := []struct {
+		name            string
+		size            int64
+		sectorsPerBlock uint8
+		features        []FeatureOpt
+	}{
+		{"default blocks, 100MB", 100 * MB, 0, nil},
+		{"default blocks, 600MB", 600 * MB, 0, nil},
+		{"one sector per block", 100 * MB, 1, []FeatureOpt{WithFeatureReservedGDTBlocksForExpansion(false)}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			outfile, f := testCreateEmptyFile(t, tt.size)
+			defer f.Close()
+			params := &Params{SectorsPerBlock: tt.sectorsPerBlock, Features: tt.features}
+			if _, err := Create(file.New(f, false), tt.size, 0, 4096, params); err != nil {
+				t.Fatalf("Create with sectorsize=4096 failed: %v", err)
+			}
+			fs, err := Read(file.New(f, true), tt.size, 0, 4096)
+			if err != nil {
+				t.Fatalf("Read with sectorsize=4096 failed: %v", err)
+			}
+			if fs.superblock.blockSize != 4096 {
+				t.Errorf("block size %d, expected 4096", fs.superblock.blockSize)
+			}
+			if out, err := exec.Command("e2fsck", "-f", "-n", outfile).CombinedOutput(); err != nil {
+				t.Fatalf("e2fsck failed: %v\n%s", err, out)
+			}
+		})
+	}
+
+	t.Run("too many sectors per block", func(t *testing.T) {
+		_, f := testCreateEmptyFile(t, 100*MB)
+		defer f.Close()
+		if _, err := Create(file.New(f, false), 100*MB, 0, 4096, &Params{SectorsPerBlock: 17}); err == nil {
+			t.Fatal("expected error for blocks of 17 sectors of 4096 bytes, got nil")
+		}
+	})
+}
+
 // TestCreateWithFeatures tests Create with various feature flags.
 func TestCreateWithFeatures(t *testing.T) {
 	t.Run("without journal", func(t *testing.T) {
