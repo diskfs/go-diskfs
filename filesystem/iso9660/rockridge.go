@@ -20,6 +20,10 @@ const (
 	rockRidgeSignatureSparseFile         = "SF"
 	rockRidge110                         = "RRIP_1991A"
 	rockRidge112                         = "IEEE_P1282"
+
+	// length of a PX entry, without and with the file serial number
+	rockRidgePXLength110 = 36
+	rockRidgePXLength112 = 44
 )
 
 // rockRidgeExtension implements suspExtension interface
@@ -249,7 +253,7 @@ func getRockRidgeExtension(id string) *rockRidgeExtension {
 			version:    "1.10",
 			descriptor: "THE ROCK RIDGE INTERCHANGE PROTOCOL PROVIDES SUPPORT FOR POSIX FILE SYSTEM SEMANTICS",
 			source:     "PLEASE CONTACT DISC PUBLISHER FOR SPECIFICATION SOURCE. SEE PUBLISHER IDENTIFIER IN PRIMARY VOLUME DESCRIPTOR FOR CONTACT INFORMATION.",
-			pxLength:   36,
+			pxLength:   rockRidgePXLength110,
 			sfLength:   12,
 		}
 	case rockRidge112:
@@ -258,7 +262,7 @@ func getRockRidgeExtension(id string) *rockRidgeExtension {
 			version:    "1.12",
 			descriptor: "THE IEEE P1282 PROTOCOL PROVIDES SUPPORT FOR POSIX FILE SYSTEM SEMANTICS.",
 			source:     "PLEASE CONTACT THE IEEE STANDARDS DEPARTMENT, PISCATAWAY, NJ, USA FOR THE P1282 SPECIFICATION.",
-			pxLength:   44,
+			pxLength:   rockRidgePXLength112,
 			sfLength:   21,
 		}
 	}
@@ -345,7 +349,7 @@ func (d rockRidgePosixAttributes) Data() []byte {
 	binary.BigEndian.PutUint32(ret[20:24], d.uid)
 	binary.LittleEndian.PutUint32(ret[24:28], d.gid)
 	binary.BigEndian.PutUint32(ret[28:32], d.gid)
-	if d.length == 44 {
+	if d.length == rockRidgePXLength112 {
 		binary.LittleEndian.PutUint32(ret[32:36], d.serial)
 		binary.BigEndian.PutUint32(ret[36:40], d.serial)
 	}
@@ -368,15 +372,16 @@ func (d rockRidgePosixAttributes) Merge([]directoryEntrySystemUseExtension) dire
 }
 
 func (r *rockRidgeExtension) parsePosixAttributes(b []byte) (directoryEntrySystemUseExtension, error) {
-	targetSize := r.pxLength
-	if len(b) != targetSize {
+	// The file serial number at the end was added in RRIP 1.12, but mkisofs and others
+	// also write it while they announce RRIP 1.10, so the length does not depend on the version.
+	if len(b) != rockRidgePXLength110 && len(b) != rockRidgePXLength112 {
 		//nolint:staticcheck // "Rock Ridge" is a proper noun
-		return nil, fmt.Errorf("Rock Ridge PX extension must be %d bytes, but received %d", targetSize, len(b))
+		return nil, fmt.Errorf("Rock Ridge PX extension must be %d or %d bytes, but received %d", rockRidgePXLength110, rockRidgePXLength112, len(b))
 	}
 	size := b[2]
-	if size != uint8(targetSize) {
+	if int(size) != len(b) {
 		//nolint:staticcheck // "Rock Ridge" is a proper noun
-		return nil, fmt.Errorf("Rock Ridge PX extension must be %d bytes, but byte 2 indicated %d", targetSize, size)
+		return nil, fmt.Errorf("Rock Ridge PX extension has %d bytes, but byte 2 indicated %d", len(b), size)
 	}
 	version := b[3]
 	if version != 1 {
@@ -417,7 +422,7 @@ func (r *rockRidgeExtension) parsePosixAttributes(b []byte) (directoryEntrySyste
 	}
 
 	var serial uint32
-	if len(b) == 44 {
+	if len(b) == rockRidgePXLength112 {
 		serial = binary.LittleEndian.Uint32(b[36:40])
 	}
 	return rockRidgePosixAttributes{
@@ -426,7 +431,7 @@ func (r *rockRidgeExtension) parsePosixAttributes(b []byte) (directoryEntrySyste
 		uid:       binary.LittleEndian.Uint32(b[20:24]),
 		gid:       binary.LittleEndian.Uint32(b[28:32]),
 		serial:    serial,
-		length:    targetSize,
+		length:    len(b),
 	}, nil
 }
 
