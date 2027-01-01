@@ -223,39 +223,6 @@ func volumeDescriptorFromBytes(b []byte) (volumeDescriptor, error) {
 func parsePrimaryVolumeDescriptor(b []byte) (*primaryVolumeDescriptor, error) {
 	blocksize := binary.LittleEndian.Uint16(b[128:130])
 
-	// expiration can be never
-	nullBytes := []byte{48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 0}
-	var err error
-	var creation, modification, expiration, effective time.Time
-	creationBytes := b[813 : 813+17]
-	modificationBytes := b[830 : 830+17]
-	expirationBytes := b[847 : 847+17]
-	effectiveBytes := b[864 : 864+17]
-	if !bytes.Equal(creationBytes, nullBytes) {
-		creation, err = decBytesToTime(creationBytes)
-		if err != nil {
-			return nil, fmt.Errorf("unable to convert creation date/time from bytes: %v", err)
-		}
-	}
-	if !bytes.Equal(modificationBytes, nullBytes) {
-		modification, err = decBytesToTime(modificationBytes)
-		if err != nil {
-			return nil, fmt.Errorf("unable to convert modification date/time from bytes: %v", err)
-		}
-	}
-	if !bytes.Equal(expirationBytes, nullBytes) {
-		expiration, err = decBytesToTime(expirationBytes)
-		if err != nil {
-			return nil, fmt.Errorf("unable to convert expiration date/time from bytes: %v", err)
-		}
-	}
-	if !bytes.Equal(effectiveBytes, nullBytes) {
-		effective, err = decBytesToTime(effectiveBytes)
-		if err != nil {
-			return nil, fmt.Errorf("unable to convert effective date/time from bytes: %v", err)
-		}
-	}
-
 	rootDirEntry, err := dirEntryFromBytes(b[156:156+34], nil)
 	if err != nil {
 		return nil, fmt.Errorf("unable to read root directory entry: %v", err)
@@ -280,10 +247,10 @@ func parsePrimaryVolumeDescriptor(b []byte) (*primaryVolumeDescriptor, error) {
 		copyrightFile:              string(b[702 : 702+37]),
 		abstractFile:               string(b[739 : 739+37]),
 		bibliographicFile:          string(b[776 : 776+37]),
-		creation:                   creation,
-		modification:               modification,
-		expiration:                 expiration,
-		effective:                  effective,
+		creation:                   volumeDateToTime(b[813 : 813+17]),
+		modification:               volumeDateToTime(b[830 : 830+17]),
+		expiration:                 volumeDateToTime(b[847 : 847+17]),
+		effective:                  volumeDateToTime(b[864 : 864+17]),
 		rootDirectoryEntry:         rootDirEntry,
 	}, nil
 }
@@ -331,39 +298,6 @@ func parseSupplementaryVolumeDescriptor(b []byte) (*supplementaryVolumeDescripto
 	volumesize := binary.LittleEndian.Uint32(b[80:84])
 	volumesizeBytes := uint64(blocksize) * uint64(volumesize)
 
-	// expiration can be never
-	nullBytes := []byte{48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 0}
-	var err error
-	var creation, modification, expiration, effective time.Time
-	creationBytes := b[813 : 813+17]
-	modificationBytes := b[830 : 830+17]
-	expirationBytes := b[847 : 847+17]
-	effectiveBytes := b[864 : 864+17]
-	if !bytes.Equal(creationBytes, nullBytes) {
-		creation, err = decBytesToTime(creationBytes)
-		if err != nil {
-			return nil, fmt.Errorf("unable to convert creation date/time from bytes: %v", err)
-		}
-	}
-	if !bytes.Equal(modificationBytes, nullBytes) {
-		modification, err = decBytesToTime(modificationBytes)
-		if err != nil {
-			return nil, fmt.Errorf("unable to convert modification date/time from bytes: %v", err)
-		}
-	}
-	if !bytes.Equal(expirationBytes, nullBytes) {
-		expiration, err = decBytesToTime(expirationBytes)
-		if err != nil {
-			return nil, fmt.Errorf("unable to convert expiration date/time from bytes: %v", err)
-		}
-	}
-	if !bytes.Equal(effectiveBytes, nullBytes) {
-		effective, err = decBytesToTime(effectiveBytes)
-		if err != nil {
-			return nil, fmt.Errorf("unable to convert effective date/time from bytes: %v", err)
-		}
-	}
-
 	// no susp extensions for the dir entry in the volume descriptor
 	rootDirEntry, err := dirEntryFromBytes(b[156:156+34], nil)
 	if err != nil {
@@ -403,10 +337,10 @@ func parseSupplementaryVolumeDescriptor(b []byte) (*supplementaryVolumeDescripto
 		copyrightFile:              bytesToUCS2String(b[702 : 702+37]),
 		abstractFile:               bytesToUCS2String(b[739 : 739+37]),
 		bibliographicFile:          bytesToUCS2String(b[776 : 776+37]),
-		creation:                   creation,
-		modification:               modification,
-		expiration:                 expiration,
-		effective:                  effective,
+		creation:                   volumeDateToTime(b[813 : 813+17]),
+		modification:               volumeDateToTime(b[830 : 830+17]),
+		expiration:                 volumeDateToTime(b[847 : 847+17]),
+		effective:                  volumeDateToTime(b[864 : 864+17]),
 		rootDirectoryEntry:         rootDirEntry,
 	}, nil
 }
@@ -512,6 +446,24 @@ func volumeDescriptorFirstBytes(t volumeDescriptorType) []byte {
 	copy(b[1:6], tmpb[3:8])
 	b[6] = isoVersion
 	return b
+}
+
+// volumeDateToTime converts a date of a volume descriptor. A date that is not set is the zero time.
+// Some programs write zero bytes instead of the digit '0', either for the whole date or only for
+// the hundredths of a second. A date that cannot be read counts as not set, so that it does not
+// make the whole image unreadable.
+func volumeDateToTime(b []byte) time.Time {
+	date := bytes.Clone(b)
+	for i := 14; i < 16; i++ {
+		if date[i] == 0 {
+			date[i] = '0'
+		}
+	}
+	t, err := decBytesToTime(date)
+	if err != nil {
+		return time.Time{}
+	}
+	return t
 }
 
 func decBytesToTime(b []byte) (time.Time, error) {

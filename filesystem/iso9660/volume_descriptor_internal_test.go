@@ -301,6 +301,48 @@ func TestParsePrimaryVolumeDescriptorNullTimestamps(t *testing.T) {
 		t.Log(diff)
 	}
 }
+
+// dates as they are found in real images, a date that cannot be read must not make the image unreadable
+func TestVolumeDescriptorUnusualDates(t *testing.T) {
+	_, validBytes, err := get9660PrimaryVolumeDescriptor()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tests := []struct {
+		name     string
+		date     []byte
+		expected time.Time
+	}{
+		{"zero bytes", make([]byte, 17), time.Time{}},
+		{"spaces", []byte("                \x00"), time.Time{}},
+		{"digits zero with a time zone", []byte("0000000000000000\x08"), time.Time{}},
+		{"zero bytes for both digits of the hundredths", []byte("20210420154716\x00\x00\x00"), time.Date(2021, 4, 20, 15, 47, 16, 0, time.UTC)},
+		{"zero byte for one digit of the hundredths", []byte("20210420154716\x000\x04"), time.Date(2021, 4, 20, 14, 47, 16, 0, time.UTC)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			for _, loc := range []int{813, 830, 847, 864} {
+				b := bytes.Clone(validBytes)
+				copy(b[loc:loc+17], tt.date)
+
+				pvd, err := parsePrimaryVolumeDescriptor(b)
+				if err != nil {
+					t.Fatalf("primary volume descriptor, date at %d: %v", loc, err)
+				}
+				svd, err := parseSupplementaryVolumeDescriptor(b)
+				if err != nil {
+					t.Fatalf("supplementary volume descriptor, date at %d: %v", loc, err)
+				}
+				primary := map[int]time.Time{813: pvd.creation, 830: pvd.modification, 847: pvd.expiration, 864: pvd.effective}[loc]
+				supplementary := map[int]time.Time{813: svd.creation, 830: svd.modification, 847: svd.expiration, 864: svd.effective}[loc]
+				if !primary.Equal(tt.expected) || !supplementary.Equal(tt.expected) {
+					t.Errorf("date at %d: expected %v, primary %v, supplementary %v", loc, tt.expected, primary, supplementary)
+				}
+			}
+		})
+	}
+}
+
 func TestPrimaryVolumeDescriptorType(t *testing.T) {
 	pvd := &primaryVolumeDescriptor{}
 	if pvd.Type() != volumeDescriptorPrimary {
