@@ -264,7 +264,17 @@ func dateTimeToTime(d, t uint16) time.Time {
 	hour := int(t >> 11)
 	return time.Date(year, month, date, hour, minute, second, 0, time.UTC)
 }
+
+// timeToDateTime converts t to the date and time fields of a directory entry.
+// They hold 1980-01-01 00:00:00 to 2107-12-31 23:59:58, so a time outside that
+// range, such as the zero time or the Unix epoch, becomes the nearest one in it.
 func timeToDateTime(t time.Time) (datePart, timePart uint16) {
+	switch year := t.Year(); {
+	case year < 1980:
+		t = time.Date(1980, time.January, 1, 0, 0, 0, 0, time.UTC)
+	case year > 2107:
+		t = time.Date(2107, time.December, 31, 23, 59, 58, 0, time.UTC)
+	}
 	year := t.Year()
 	month := int(t.Month())
 	day := t.Day()
